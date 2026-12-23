@@ -40,7 +40,7 @@ const PATHS = {
 const icon = (name, size = 16, width = 2) => `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name]}</svg>`;
 
 /* ---------- shared pieces ---------- */
-const brand = (cls = '') => `<a class="brand ${cls}" href="#/" aria-label="Your Logo"><img src="assets/logo.svg" alt=""><img src="assets/logo-text.svg" alt=""></a>`;
+const brand = (cls = '') => `<a class="brand ${cls}" href="#/" aria-label="Debatiom"><img src="assets/logo.svg" alt=""><img src="assets/logo-text.svg" alt=""></a>`;
 const flag = (cls = '') => {
   const label = lang === 'vi' ? 'Switch to English' : 'Chuyển sang tiếng Việt';
   return `<button class="flag ${cls}" data-act="lang" aria-label="${label}" title="${label}"><img src="assets/flag-${lang}.svg" alt=""></button>`;
