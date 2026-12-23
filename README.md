@@ -1,6 +1,6 @@
 # Big_Data
 
-## Debatium front-end clone
+## Debatiom
 
 A study re-creation of the public pages of [debatium.org](https://debatium.org/) in plain HTML, CSS and JavaScript. No framework, no build step.
 
@@ -20,4 +20,4 @@ Routes: `#/`, `#/spars`, `#/spar/s1`, `#/spar-booking`, `#/tournaments`, `#/spar
 
 There is no backend. The login and register forms only validate input; nothing is sent or stored. Pages behind login are not included.
 
-The logo, mascot, avatar, coin and tournament posters are placeholders: overwrite the SVG files in `assets/` with your own. The Debatium name, written content, contact details and tournament information still come from the original site and belong to their owners. This project is not affiliated with them. Get permission, or replace that content, before deploying it.
+The logo, mascot, avatar, coin and tournament posters are placeholders: overwrite the SVG files in `assets/` with your own. Contact details are placeholders too. The interface design, most interface text and the tournament information come from the original site and belong to their owners. This project is not affiliated with Debatium. Get permission, or replace that content, before deploying it.
