@@ -1,4 +1,4 @@
-/* Debatium front-end clone: hash router + template strings, no dependencies. */
+/* Debatiom front-end clone: hash router + template strings, no dependencies. */
 'use strict';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -10,7 +10,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage blocked */ } },
 };
 
-let lang = store.get('debatium_lang') === 'en' ? 'en' : 'vi';
+let lang = store.get('debatiom_lang') === 'en' ? 'en' : 'vi';
 let t = COPY[lang];
 let cleanups = [];
 let previousPath = null;
@@ -50,9 +50,9 @@ const footer = () => {
   const c = t.footer.contact;
   return `<footer class="footer"><div class="footer-in">
     <address aria-label="${c.aria}"><p class="footer-title">${c.title}</p><ul>
-      <li>${c.phoneLabel}: <a href="tel:+84964384695">0964384695</a> (${c.phoneNote})</li>
-      <li>${c.emailLabel}: <a href="mailto:contact@debatium.org">contact@debatium.org</a></li>
-      <li>${c.facebookLabel}: <a href="https://www.facebook.com/debatium.org" target="_blank" rel="noopener noreferrer">Debatium (www.facebook.com/debatium.org)</a></li>
+      <li>${c.phoneLabel}: 0000 000 000 (${c.phoneNote})</li>
+      <li>${c.emailLabel}: <a href="mailto:contact@example.com">contact@example.com</a></li>
+      <li>${c.facebookLabel}: Debatiom</li>
     </ul></address>
     <nav aria-label="${t.footer.legalNavigation}"><a href="#/privacy">${t.footer.privacy}</a><a href="#/terms">${t.footer.terms}</a></nav>
   </div></footer>`;
@@ -299,7 +299,7 @@ const notFoundPage = {
   html: () => { const n = t.auth.notFound; return `<main class="lost"><div><h1>4<span>0</span>4</h1><div class="lost-card"><span class="compass">🧭</span><h2>${n.heading}</h2><p>${n.subtitle}</p></div><div class="lost-actions"><button data-act="go-back">${icon('arrowLeft', 16)} ${n.goBack}</button><a href="#/">${icon('home', 16)} ${n.dashboard}</a></div></div></main>`; },
 };
 const legalPage = {
-  html: () => `<div class="legal-page"><header><nav><a class="legal-brand" href="#/">Debatium</a><a class="legal-home" href="#/">${icon('arrowLeft', 17)} ${lang === 'en' ? 'Back to home' : 'Về trang chủ'}</a></nav></header><main><article class="legal">${t.legal}</article></main></div>`,
+  html: () => `<div class="legal-page"><header><nav><a class="legal-brand" href="#/">Debatiom</a><a class="legal-home" href="#/">${icon('arrowLeft', 17)} ${lang === 'en' ? 'Back to home' : 'Về trang chủ'}</a></nav></header><main><article class="legal">${t.legal}</article></main></div>`,
 };
 
 /* ---------- judge booking ---------- */
@@ -541,7 +541,7 @@ function keepFocus(el, refresh) {
   $(`${scope} [data-act="${act}"]${key ? `[data-key="${key}"]` : ''}${value ? `[data-value="${CSS.escape(value)}"]` : ''}`)?.focus({ preventScroll: true });
 }
 const ACTIONS = {
-  lang() { lang = lang === 'vi' ? 'en' : 'vi'; t = COPY[lang]; store.set('debatium_lang', lang); render(); $('.flag')?.focus({ preventScroll: true }); },
+  lang() { lang = lang === 'vi' ? 'en' : 'vi'; t = COPY[lang]; store.set('debatiom_lang', lang); render(); $('.flag')?.focus({ preventScroll: true }); },
   'close-modal': closeModal,
   'need-login'() { location.hash = '#/login'; },
   'go-back'() { if (history.length > 1) history.back(); else location.hash = '#/'; },
