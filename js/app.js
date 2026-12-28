@@ -1,4 +1,4 @@
-/* Debatiom front-end clone: hash router + template strings, no dependencies. */
+/* Debatiom front end: hash router + template strings, no dependencies. Data comes from server.py. */
 'use strict';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -14,6 +14,19 @@ let lang = store.get('debatiom_lang') === 'en' ? 'en' : 'vi';
 let t = COPY[lang];
 let cleanups = [];
 let previousPath = null;
+let me = null; // the signed-in account: { id, name, role }
+const db = () => DB_COPY[lang];
+const val = v => VALUES[v]?.[lang === 'vi' ? 0 : 1] ?? v;
+/* Calls server.py. Throws an Error whose message is a key of DB_COPY.errors. */
+async function api(path, body) {
+  let res;
+  try { res = await fetch(`/api/${path}`, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); } catch { throw new Error('offline'); }
+  if (!res.headers.get('Content-Type')?.includes('json')) throw new Error('offline');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+const errorText = e => db().errors[e.message] ?? db().errors.other;
 const later = (fn, ms) => { const id = setTimeout(fn, ms); cleanups.push(() => clearTimeout(id)); };
 
 /* ---------- icons ---------- */
@@ -45,7 +58,8 @@ const flag = (cls = '') => {
   const label = lang === 'vi' ? 'Switch to English' : 'Chuyển sang tiếng Việt';
   return `<button class="flag ${cls}" data-act="lang" aria-label="${label}" title="${label}"><img src="assets/flag-${lang}.svg" alt=""></button>`;
 };
-const header = (cls = '') => `<header class="topbar ${cls}"><div class="topbar-in">${brand()}<div class="row gap-12">${flag()}<a class="btn-login" href="#/login">${t.nav.login}</a></div></div></header>`;
+const account = () => `${me.role === 'Admin' ? `<a class="nav-link" href="#/admin">${db().admin.nav}</a>` : ''}<span class="me"><b>${esc(me.name)}</b><small>${db().roles[me.role]}</small></span><button class="btn-plain" data-act="logout">${db().logout}</button>`;
+const header = (cls = '') => `<header class="topbar ${cls}"><div class="topbar-in">${brand()}<div class="row gap-12"><a class="nav-link" href="#/data">${db().data.nav}</a>${flag()}${me ? account() : `<a class="btn-login" href="#/login">${t.nav.login}</a>`}</div></div></header>`;
 const footer = () => {
   const c = t.footer.contact;
   return `<footer class="footer"><div class="footer-in">
@@ -54,7 +68,7 @@ const footer = () => {
       <li>${c.emailLabel}: <a href="mailto:contact@example.com">contact@example.com</a></li>
       <li>${c.facebookLabel}: Debatiom</li>
     </ul></address>
-    <nav aria-label="${t.footer.legalNavigation}"><a href="#/privacy">${t.footer.privacy}</a><a href="#/terms">${t.footer.terms}</a></nav>
+    <nav aria-label="${t.footer.legalNavigation}"><a href="#/data">${db().data.nav}</a><a href="#/privacy">${t.footer.privacy}</a><a href="#/terms">${t.footer.terms}</a></nav>
   </div></footer>`;
 };
 const avatar = (cls = '') => `<img class="avatar ${cls}" src="assets/avatar.svg" alt="">`;
@@ -92,7 +106,7 @@ function sparCard(s) {
   const shown = s.debaters.length > 5 ? s.debaters.slice(0, 4) : s.debaters;
   const extra = s.debaters.length - shown.length;
   return `<article class="spar" data-act="open-spar" data-id="${s.id}">
-    <div class="spar-top"><span class="tag">${s.format}</span><span class="spar-time">${timeLabel(s)}</span></div>
+    <div class="spar-top"><div class="row gap-8"><span class="tag">${s.format}</span><span class="tag sample">${db().sample}</span></div><span class="spar-time">${timeLabel(s)}</span></div>
     <h3><a href="#/spar/${s.id}">${esc(s.name)}</a></h3>
     <p class="${s.motion ? 'motion' : 'motion tba'}">${esc(s.motion || c.motionTBA)}</p>
     <div class="spar-bottom"><div>
@@ -110,20 +124,40 @@ function sparCard(s) {
       </div></div></div>
   </article>`;
 }
+/* A finished spar from the database. */
+function pastCard(s) {
+  const d = db(), c = t.spar.card, face = (p, role) => `<span class="has-tip">${avatar(p.host ? 'host' : '')}${personTip({ ...p, level: val(p.level) }, role)}</span>`;
+  const facts = [val(s.type), t.home.filters.languageLabels[s.language], s.free ? val('Free') : fill(d.coins, { n: s.fee })];
+  return `<article class="spar past"><div class="spar-top"><span class="tag ${s.status.toLowerCase()}">${val(s.status)}</span><span class="spar-time">${timeLabel(s)}</span></div>
+    <h3>${esc(val(s.topic))}</h3><p class="motion">${esc(facts.join(' · '))}${s.cancel ? `<br>${esc(val(s.cancel))}` : ''}</p>
+    <div class="spar-bottom"><div class="row gap-12"><div class="stack">${s.debaters.map(p => face(p, c.hoverDebater)).join('')}</div><span class="meta">${icon('users', 12)} ${fill(d.debaters, { n: s.debaters.length })}</span></div>
+      <div class="row gap-8">${s.judge ? `${face(s.judge, c.hoverJudge)}<span class="meta">${esc(fill(c.judgeInfo, { name: s.judge.name, level: val(s.judge.level) }))}</span>` : `<span class="meta">${d.noJudge}</span>`}</div></div></article>`;
+}
+const pager = (act, page, pages) => (pages > 1 ? `<div class="pager"><button data-act="${act}" data-value="-1" ${page === 1 ? 'disabled' : ''} aria-label="${db().previous}">${icon('left', 18)}</button>${page} / ${pages}<button data-act="${act}" data-value="1" ${page === pages ? 'disabled' : ''} aria-label="${db().next}">${icon('right', 18)}</button></div>` : '');
 const byTime = (a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`);
 
 /* ---------- home ---------- */
-const home = { tab: 'find', query: '', open: false, collapsed: new Set(), filters: { language: [], format: [], judgeType: [], status: [] },
+const home = { tab: 'find', page: 1, past: null, pastError: '', query: '', open: false, collapsed: new Set(), filters: { language: [], format: [], judgeType: [], status: [] },
   quick: { role: 'Debater', format: 'WSDC', time: 'weekend', date: '', judgeType: 'paid' } };
 const filterCount = () => Object.values(home.filters).flat().length;
+async function loadPast() {
+  try {
+    home.past = (await api('spars')).map(x => ({ past: true, topic: x.Motion_Topic, type: x.Motion_Type, status: x.Spar_Status, cancel: x.Cancel_Reason, fee: x.Fee_Coins, free: x.Fee_Mode === 'Free',
+      language: x.Language === 'Vietnamese' ? 'vie' : 'eng', date: x.Start_Time.slice(0, 10), start: x.Start_Time.slice(11, 16), end: x.End_Time.slice(11, 16),
+      judge: x.people.find(p => p.type === 'Judge'), debaters: x.people.filter(p => p.type === 'Debater') }));
+    home.pastError = '';
+  } catch (e) { home.pastError = e; }
+  if ($('#home-search')) refreshHome();
+}
 function filterGroups() {
   const f = t.home.filters;
+  /* The database has no format, and a finished spar is not looking for anyone. */
   return [
     ['language', f.language, { eng: f.languageLabels.eng, vie: f.languageLabels.vie }],
     ['format', f.format, { WSDC: 'WSDC', BP: 'BP', Others: f.otherFormats }],
     ['judgeType', f.judgeType, f.judgeTypeLabels],
     ['status', f.status, Object.fromEntries(['Seeking Debaters', 'Seeking Judges', 'Full Participants'].map(k => [k, f.statusLabels[k]]))],
-  ];
+  ].filter(([key]) => home.tab !== 'history' || key === 'language' || key === 'judgeType');
 }
 function matchesHome(s) {
   const f = home.filters, open = s.debaters.length < seats(s);
@@ -132,11 +166,18 @@ function matchesHome(s) {
   if (f.judgeType.length && !f.judgeType.includes(s.free ? 'free' : 'paid')) return false;
   if (f.status.length && !f.status.some(x => (x === 'Full Participants' ? !open : x === 'Seeking Debaters' ? open : !s.judge))) return false;
   const q = home.query.trim().toLowerCase();
-  return !q || `${s.name} ${s.motion}`.toLowerCase().includes(q);
+  const words = s.past ? [s.topic, val(s.topic), ...s.debaters.map(p => p.name), s.judge?.name] : [s.name, s.motion];
+  return !q || words.join(' ').toLowerCase().includes(q);
 }
 function homeList() {
-  /* History belongs to signed-in users, so guests always see the empty state. */
-  const items = home.tab === 'history' ? [] : SPARS.filter(matchesHome).sort(byTime);
+  const history = home.tab === 'history', per = 10;
+  if (history && !home.past) return `<div class="empty"><p>${home.pastError ? errorText(home.pastError) : db().loading}</p></div>`;
+  const items = history ? home.past.filter(matchesHome) : SPARS.filter(matchesHome).sort(byTime);
+  if (history && items.length) {
+    const pages = Math.ceil(items.length / per);
+    home.page = Math.min(Math.max(1, home.page), pages);
+    return items.slice((home.page - 1) * per, home.page * per).map(pastCard).join('') + pager('home-page', home.page, pages);
+  }
   if (items.length) return items.map(sparCard).join('');
   return `<div class="empty"><p>${t.home.empty.noMatches}</p>${filterCount() ? `<button class="btn-dark" data-act="clear-filters">${t.home.empty.clearFilters}</button>` : ''}</div>`;
 }
@@ -192,11 +233,11 @@ function refreshSpars() {
   sparsView.page = Math.min(Math.max(1, sparsView.page), pages);
   const page = sparsView.page;
   $('#list').innerHTML = (all.length ? all.slice((page - 1) * per, page * per).map(sparCard).join('') : `<div class="empty"><p>${s.states.empty}</p></div>`)
-    + (pages > 1 ? `<div class="pager"><button data-act="page" data-value="-1" ${page === 1 ? 'disabled' : ''} aria-label="${s.pagination.previous}">${icon('left', 18)}</button>${page} / ${pages}<button data-act="page" data-value="1" ${page === pages ? 'disabled' : ''} aria-label="${s.pagination.next}">${icon('right', 18)}</button></div>` : '');
+    + pager('page', page, pages);
   $$('.format-switch button').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === sparsView.format));
 }
 const sparsPage = {
-  html: () => { const s = t.spars; return `<div class="spars-page"><header class="spars-head">${brand('big')}<div class="row gap-12"><a class="btn-line" href="#/login">${s.nav.signIn}</a><a class="btn-mid" href="#/login">${s.nav.signUp}</a></div></header>
+  html: () => { const s = t.spars; return `<div class="spars-page"><header class="spars-head">${brand('big')}<div class="row gap-12">${me ? account() : `<a class="btn-line" href="#/login">${s.nav.signIn}</a><a class="btn-mid" href="#/register">${s.nav.signUp}</a>`}</div></header>
     <div class="spars-bar"><strong>${s.tabs.upcoming}</strong><div class="row gap-12 wrap-row"><button class="btn-mid" data-act="need-login">${s.actions.hostSpar}</button>
       <div class="searchbox small">${icon('search', 16)}<input id="spars-search" type="text" aria-label="${s.actions.searchPlaceholder}" placeholder="${s.actions.searchPlaceholder}" value="${esc(sparsView.query)}"></div>
       <div class="format-switch" role="group" aria-label="${s.actions.filter}">${['all', 'BP', 'WSDC'].map(f => `<button data-act="spars-format" data-value="${f}">${f === 'all' ? s.actions.allFormats : f}</button>`).join('')}</div></div></div>
@@ -216,7 +257,7 @@ const detailPage = {
     const who = (p, host) => `<li>${avatar()}<b>${esc(p.name)}</b>${host ? `<em>${c.card.roleHost}</em>` : ''}<small>@${esc(p.username)}</small></li>`;
     const head = text => `<h2 class="rule">${text}</h2>`;
     return `${header('large')}<main class="detail"><a class="back" href="#/">${icon('arrowLeft', 16)} ${d.back}</a>
-      <h1>${esc(s.name)} ${d.sparLaunchingIn}...</h1>
+      <h1>${esc(s.name)} ${d.sparLaunchingIn}...</h1><span class="tag sample">${db().sample}</span>
       <section class="countdown"><img src="assets/mascot.svg" alt=""><div id="clock"></div></section>
       <div class="facts">${fact('calendar', d.dateFieldLabel, when)}${fact('language', d.language, t.home.filters.languageLabels[s.language])}${fact('ruler', d.format, s.format)}<button class="btn-join" data-act="need-login">${d.requestToJoin}</button></div>
       <div class="hooks"><section><div class="bars">${d.dayAbbreviations.map((x, i) => `<span class="${i === today ? 'on' : ''}"><i></i>${x}</span>`).join('')}</div><p>${d.hookBusyDayCaption}</p></section>
@@ -246,16 +287,19 @@ const detailPage = {
 };
 
 /* ---------- auth ---------- */
-/* No backend: input is validated, then discarded. Nothing is stored or sent. */
-const demoNote = () => (lang === 'vi' ? 'Bản demo không có máy chủ: không có gì được gửi đi.' : 'Demo without a backend: nothing was sent.');
 let termsRead = false;
 const field = (name, label, placeholder, type = 'text') => `<div class="field"><label for="f-${name}">${label} *</label><div class="input-wrap"><input id="f-${name}" name="${name}" type="${type}" placeholder="${placeholder}" autocomplete="off" class="${type === 'password' ? 'pw' : ''}">${type === 'password' ? `<button type="button" data-act="toggle-pw" aria-label="Show password" aria-pressed="false">${icon('eye', 18)}</button>` : ''}</div></div>`;
+const selectField = name => `<div class="field"><label for="f-${name}">${db().fields[name]} *</label><div class="input-wrap"><select id="f-${name}" name="${name}"><option value="">${db().choose}</option>${CHOICES[name].map(v => `<option value="${v}">${val(v)}</option>`).join('')}</select></div></div>`;
+const rolePick = () => `<fieldset class="role"><legend>${db().role} *</legend>${['Debater', 'Judge'].map(v => `<label><input type="radio" name="role" value="${v}"><span><b>${db().roles[v]}</b><small>${db().roleHints[v]}</small></span></label>`).join('')}</fieldset>`;
+/* Hidden until the role is chosen. A disabled fieldset is left out of the form data. */
+const roleFields = () => `<fieldset class="role-fields" data-role="Debater" hidden disabled>${['institution', 'experience', 'channel'].map(selectField).join('')}</fieldset>
+  <fieldset class="role-fields" data-role="Judge" hidden disabled>${selectField('judgeLevel')}<div class="field"><label for="f-years">${db().fields.years} *</label><div class="input-wrap"><input id="f-years" name="years" type="number" min="0" max="99" step="1" inputmode="numeric"></div></div></fieldset>`;
 const authPage = kind => ({
   html() {
     const a = t.auth, c = a.common, login = kind === 'login', r = a.register, l = a.login;
     const fields = login
-      ? field('email', c.emailLabel, c.emailPlaceholder, 'email') + field('password', c.passwordLabel, c.passwordPlaceholder, 'password') + `<a class="forgot" href="#/forgot-password">${l.forgotPassword}</a>`
-      : field('fullName', r.fullNameLabel, r.fullNamePlaceholder) + field('username', r.usernameLabel, r.usernamePlaceholder) + field('email', c.emailLabel, c.emailPlaceholder, 'email') + field('password', c.passwordLabel, c.passwordPlaceholder, 'password') + field('confirm', r.confirmPasswordLabel, c.passwordPlaceholder, 'password');
+      ? field('email', db().loginName, c.emailPlaceholder) + field('password', c.passwordLabel, c.passwordPlaceholder, 'password') + `<a class="forgot" href="#/forgot-password">${l.forgotPassword}</a>`
+      : rolePick() + field('fullName', r.fullNameLabel, r.fullNamePlaceholder) + field('username', r.usernameLabel, r.usernamePlaceholder) + field('email', c.emailLabel, c.emailPlaceholder, 'email') + field('password', c.passwordLabel, c.passwordPlaceholder, 'password') + field('confirm', r.confirmPasswordLabel, c.passwordPlaceholder, 'password') + selectField('city') + roleFields();
     const agree = login ? '' : `<div class="agree"><input type="checkbox" id="agree"><div><label for="agree">${r.ethicsCheckbox}</label><button type="button" class="link" data-act="terms">${r.ethicsCodeLink}</button><p id="agree-hint">${r.ethicsHint}</p></div></div>`;
     return `<main class="auth">${flag('corner')}<div class="auth-box">${brand('big')}<div class="auth-card"><div class="auth-tabs ${kind}"><a href="#/login" ${login ? 'aria-current="page"' : ''}>${l.tabLabel}</a><a href="#/register" ${login ? '' : 'aria-current="page"'}>${r.tabLabel}</a></div>
       <form id="auth-form" data-kind="${kind}" class="${kind}" novalidate>${fields}<div class="error" role="alert" hidden></div>${agree}
@@ -266,19 +310,23 @@ const authPage = kind => ({
   },
   init() { termsRead = false; },
 });
-function submitAuth(form) {
+async function submitAuth(form) {
   const a = t.auth, v = Object.fromEntries(new FormData(form)), r = a.register;
   const blank = k => !v[k]?.trim();
   let error = '';
   if (form.dataset.kind === 'login') error = blank('email') ? a.login.emailRequired : blank('password') ? a.login.passwordRequired : '';
-  else error = blank('fullName') ? r.fullNameRequired : blank('username') ? r.usernameRequired : blank('email') ? r.emailRequired : v.password.length < 8 ? r.passwordTooShort : v.password !== v.confirm ? r.passwordsMismatch : !$('#agree').checked ? r.ethicsRequired : '';
-  const box = $('.error', form);
-  box.hidden = !error;
-  box.textContent = error;
+  else error = !v.role ? db().roleRequired : blank('fullName') ? r.fullNameRequired : blank('username') ? r.usernameRequired : blank('email') ? r.emailRequired : v.password.length < 8 ? r.passwordTooShort : v.password !== v.confirm ? r.passwordsMismatch : $$('select:enabled, #f-years:enabled', form).some(x => !x.value) ? db().choiceRequired : !$('#agree').checked ? r.ethicsRequired : '';
+  const box = $('.error', form), button = $('[type=submit]', form);
+  const show = message => { box.hidden = !message; box.textContent = message; };
+  show(error);
   if (error) return;
-  form.reset();
-  toast(demoNote());
-  if (form.dataset.kind === 'register') location.hash = '#/check-your-email';
+  button.disabled = true;
+  try {
+    me = await api(form.dataset.kind, v);
+    if (form.dataset.kind === 'register') toast(db().created);
+    location.hash = me.role === 'Admin' ? '#/admin' : '#/';
+  } catch (e) { show(errorText(e)); }
+  button.disabled = false;
 }
 function openTerms() {
   const m = t.auth.ethicsModal;
@@ -491,7 +539,7 @@ function refreshNow() {
   $('#now').innerHTML = `<div class="progress"><div><i style="width:${progress / 7 * 100}%"></i></div></div>${html}`;
 }
 function nowNext() {
-  if (now.step === 'result') { location.hash = '#/login'; return; }
+  if (now.step === 'result') { location.hash = me ? '#/' : '#/login'; return; }
   now.step = NOW_STEPS[NOW_STEPS.indexOf(now.step) + 1];
   refreshNow();
   if (now.step === 'loading') runLoading();
@@ -510,10 +558,64 @@ const nowPage = {
   },
 };
 
+/* ---------- data ---------- */
+const num = (n, digits = 0) => new Intl.NumberFormat(locale(), { maximumFractionDigits: digits }).format(n);
+function bars({ column, values }) {
+  const total = values.reduce((sum, [, n]) => sum + n, 0), top = Math.max(...values.map(([, n]) => n));
+  return `<section class="bars-group"><h3>${column}</h3><ul>${values.map(([v, n]) => `<li><span>${esc(val(v))}</span><i><u style="width:${(n / top) * 100}%"></u></i><b>${num(n)}</b><small>${num((n / total) * 100)}%</small></li>`).join('')}</ul></section>`;
+}
+function dataHtml(x) {
+  const d = db().data, i = lang === 'vi' ? 0 : 1, day = s => new Intl.DateTimeFormat(locale(), { dateStyle: 'long' }).format(new Date(s.replace(' ', 'T')));
+  return `<p class="data-intro">${fill(d.intro, { from: day(x.period[0]), to: day(x.period[1]) })}</p>
+    <section class="data-card"><h2>${d.numbers}</h2><div class="table-wrap" tabindex="0" role="region" aria-label="${d.numbers}"><table class="numbers"><thead><tr>${['measure', 'count', 'min', 'median', 'mean', 'max'].map(k => `<th scope="col">${d[k]}</th>`).join('')}</tr></thead>
+      <tbody>${Object.entries(x.numbers).map(([k, n]) => `<tr><th scope="row">${d.measures[k]}</th>${['count', 'min', 'median', 'mean', 'max'].map(c => `<td>${num(n[c], n.max < 200 ? 1 : 0)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>
+    ${DICTIONARY.map(({ table, about, columns }) => `<section class="data-card"><div class="between"><h2>${table}</h2><span class="tag">${fill(d.rows, { n: num(x.counts[table]) })}</span></div><p>${about[i]}</p>
+      <div class="bars-grid">${x.groups.filter(g => g.table === table && g.values.length).map(bars).join('')}</div>
+      <details><summary>${fill(d.columns, { n: columns.length })}</summary><div class="table-wrap"><table><thead><tr><th scope="col">${d.column}</th><th scope="col">${d.key}</th><th scope="col">${d.meaning}</th></tr></thead>
+        <tbody>${columns.map(([name, key, vi, en]) => `<tr><th scope="row">${name}</th><td>${key}</td><td>${[vi, en][i]}</td></tr>`).join('')}</tbody></table></div></details></section>`).join('')}`;
+}
+const dataPage = {
+  html: () => `${header()}<main class="data"><h1>${db().data.title}</h1><div id="data"><p class="empty">${db().loading}</p></div></main>${footer()}`,
+  async init() {
+    let html;
+    try { html = dataHtml(await api('stats')); } catch (e) { html = `<p class="empty">${errorText(e)}</p>`; }
+    if ($('#data')) $('#data').innerHTML = html;
+  },
+};
+
+/* ---------- admin ---------- */
+const admin = { table: 'User', query: '', page: 1, request: 0 };
+async function refreshAdmin() {
+  const a = db().admin, request = ++admin.request;
+  $$('.admin-tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === admin.table));
+  let html;
+  try {
+    const x = await api(`admin/${admin.table}?${new URLSearchParams({ q: admin.query, page: admin.page })}`);
+    admin.page = x.page;
+    html = `<p class="meta">${fill(a.total, { n: num(x.total) })}</p>${x.rows.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="${admin.table}"><table><thead><tr>${x.columns.map(c => `<th scope="col">${c}</th>`).join('')}</tr></thead>
+      <tbody>${x.rows.map(row => `<tr>${row.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : `<p class="empty">${a.none}</p>`}${pager('admin-page', x.page, x.pages)}`;
+  } catch (e) {
+    /* The server forgets sign-ins when it restarts. */
+    if (e.message === 'forbidden') { me = null; render(); return; }
+    html = `<p class="empty">${errorText(e)}</p>`;
+  }
+  /* Typing quickly sends several requests: only the newest may draw. */
+  if (request === admin.request && $('#admin')) $('#admin').innerHTML = html;
+}
+const adminPage = {
+  html() {
+    const a = db().admin;
+    if (me?.role !== 'Admin') return `${header()}<main class="data"><div class="empty"><p>${a.denied}</p>${me ? '' : `<a class="btn-dark" href="#/login">${t.nav.login}</a>`}</div></main>${footer()}`;
+    return `${header()}<main class="data"><h1>${a.title}</h1><p class="data-intro">${a.intro}</p><div class="format-switch admin-tabs" role="group" aria-label="${a.title}">${DICTIONARY.map(({ table }) => `<button data-act="admin-table" data-value="${table}">${table}</button>`).join('')}</div>
+      <div class="searchbox">${icon('search', 16)}<input type="search" id="admin-search" aria-label="${a.search}" placeholder="${a.search}" value="${esc(admin.query)}"></div><div id="admin"></div></main>${footer()}`;
+  },
+  init() { if (me?.role === 'Admin') refreshAdmin(); },
+};
+
 /* ---------- router ---------- */
 const ROUTES = {
   '': homePage, dashboard: homePage, login: authPage('login'), register: authPage('register'), 'forgot-password': forgotPage, 'check-your-email': checkEmailPage,
-  spars: sparsPage, spar: detailPage, 'spar-booking': bookingPage, tournaments: tourPage, sparnow: nowPage, privacy: legalPage, terms: legalPage,
+  spars: sparsPage, spar: detailPage, 'spar-booking': bookingPage, tournaments: tourPage, sparnow: nowPage, data: dataPage, admin: adminPage, privacy: legalPage, terms: legalPage,
 };
 function render() {
   cleanups.forEach(fn => fn());
@@ -543,21 +645,34 @@ function keepFocus(el, refresh) {
 const ACTIONS = {
   lang() { lang = lang === 'vi' ? 'en' : 'vi'; t = COPY[lang]; store.set('debatiom_lang', lang); render(); $('.flag')?.focus({ preventScroll: true }); },
   'close-modal': closeModal,
-  'need-login'() { location.hash = '#/login'; },
+  'need-login'() { if (me) toast(db().notBuilt); else location.hash = '#/login'; },
+  async logout() {
+    try { await api('logout', {}); } catch (e) { toast(errorText(e)); return; }
+    me = null;
+    Object.assign(admin, { table: 'User', query: '', page: 1 });
+    render();
+  },
+  'home-page'(el) { home.page += Number(el.dataset.value); refreshHome(); scrollTo(0, 0); },
+  'admin-table'(el) { Object.assign(admin, { table: el.dataset.value, page: 1 }); refreshAdmin(); },
+  async 'admin-page'(el) { const { value } = el.dataset; admin.page += Number(value); await refreshAdmin(); $(`[data-act="admin-page"][data-value="${value}"]`)?.focus({ preventScroll: true }); },
   'go-back'() { if (history.length > 1) history.back(); else location.hash = '#/'; },
   'open-spar'(el, e) { if (!e.target.closest('.has-tip, .join')) location.hash = `#/spar/${el.dataset.id}`; },
   'join-menu'(el) { const m = el.nextElementSibling, open = m.hidden; closeMenus(); m.hidden = !open; el.setAttribute('aria-expanded', open); },
-  tab(el) { home.tab = el.dataset.value; refreshHome(); },
+  tab(el) {
+    /* The tabs offer different filters, so none may stay active unseen. */
+    if (home.tab !== el.dataset.value) { home.tab = el.dataset.value; home.page = 1; ACTIONS['clear-filters'](); }
+    if (home.tab === 'history' && !home.past) loadPast();
+  },
   'toggle-filters'() { home.open = !home.open; refreshHome(); },
-  'clear-filters'() { Object.keys(home.filters).forEach(k => { home.filters[k] = []; }); refreshHome(); },
+  'clear-filters'() { Object.keys(home.filters).forEach(k => { home.filters[k] = []; }); home.page = 1; refreshHome(); },
   collapse(el) { const k = el.dataset.key; if (!home.collapsed.delete(k)) home.collapsed.add(k); keepFocus(el, refreshHome); },
-  filter(el) { toggleIn(home.filters[el.dataset.key], el.dataset.value); keepFocus(el, refreshHome); },
+  filter(el) { home.page = 1; toggleIn(home.filters[el.dataset.key], el.dataset.value); keepFocus(el, refreshHome); },
   quick(el) { home.quick[el.dataset.key] = el.dataset.value; keepFocus(el, () => { $('#quick-form').innerHTML = quickHtml(); }); },
   'spars-format'(el) { sparsView.format = el.dataset.value; sparsView.page = 1; refreshSpars(); },
   page(el) { sparsView.page += Number(el.dataset.value); refreshSpars(); },
   async share() { try { await navigator.clipboard.writeText(location.href); toast(t.detail.sparLinkCopied); } catch { toast(location.href); } },
   'toggle-pw'(el) { const i = el.previousElementSibling, show = i.type === 'password'; i.type = show ? 'text' : 'password'; el.innerHTML = icon(show ? 'eyeOff' : 'eye', 18); el.setAttribute('aria-pressed', show); },
-  google() { toast(demoNote()); },
+  google() { toast(db().noGoogle); },
   terms: openTerms,
   agree() { termsRead = true; closeModal(); $('#agree').checked = true; $('#agree-hint').hidden = true; },
   'book-fee'(el) { booking.fee = el.dataset.value; keepFocus(el, refreshBooking); },
@@ -607,25 +722,27 @@ document.addEventListener('pointermove', e => {
 ['pointerup', 'pointercancel'].forEach(n => document.addEventListener(n, () => { picker.painting = null; }));
 document.addEventListener('input', e => {
   const { id, value } = e.target;
-  if (id === 'home-search') { home.query = value; refreshHome(); }
+  if (id === 'home-search') { home.query = value; home.page = 1; refreshHome(); }
+  if (id === 'admin-search') { admin.query = value; admin.page = 1; refreshAdmin(); }
   if (id === 'spars-search') { sparsView.query = value; sparsView.page = 1; refreshSpars(); }
   if (id === 'tour-search') { tour.query = value; refreshTour(); }
   if (e.target.closest('.quick-date')) home.quick.date = value;
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'book-format') { booking.format = e.target.value; refreshBooking(); $('#book-format').focus(); }
+  if (e.target.name === 'role') $$('.role-fields').forEach(f => { f.hidden = f.disabled = f.dataset.role !== e.target.value; });
   if (e.target.id === 'agree' && !termsRead) { e.target.checked = false; openTerms(); }
 });
 document.addEventListener('submit', e => {
   e.preventDefault();
   const form = e.target;
-  if (form.id === 'quick-form') location.hash = '#/login';
+  if (form.id === 'quick-form') ACTIONS['need-login']();
   if (form.id === 'auth-form') submitAuth(form);
   if (form.id === 'forgot-form') {
     const ok = form.email.value.trim(), box = $('.error', form);
     box.hidden = !!ok;
     box.textContent = t.auth.forgotPassword.emailRequired;
-    if (ok) { form.reset(); toast(demoNote()); }
+    if (ok) { form.reset(); toast(db().noEmail); }
   }
   if (form.id === 'slot-form') {
     const v = Object.fromEntries(new FormData(form));
@@ -656,4 +773,4 @@ document.addEventListener('keydown', e => {
   }
 });
 addEventListener('hashchange', render);
-render();
+api('me').then(user => { me = user; }, () => { /* offline: browse as a guest */ }).then(render);

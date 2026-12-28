@@ -1,5 +1,4 @@
-/* Invented data standing in for api.debatium.org. Every person here is fictional.
-   To go live, replace SPARS and SLOTS with fetch() results of the same shape. */
+/* Invented upcoming spars and judge slots, shown as samples because every spar in the database is over. Every person here is fictional. */
 const pad = n => String(n).padStart(2, '0');
 const isoDay = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const inDays = n => { const d = new Date(); d.setDate(d.getDate() + n); return isoDay(d); };

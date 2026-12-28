@@ -535,7 +535,7 @@ const COPY = {
     }
    ]
   },
-  "legal": "<h1>DEBATIOM</h1><h2>Điều khoản của bản demo</h2><hr><h2>1. Đây là gì</h2><p>Debatiom là một dự án học tập về giao diện web. Trang này không cung cấp dịch vụ thật.</p><h2>2. Dữ liệu</h2><p>Trang không có máy chủ. Biểu mẫu đăng nhập và đăng ký chỉ kiểm tra dữ liệu bạn nhập; không có gì được gửi đi hay lưu lại. Vui lòng không nhập mật khẩu thật.</p><p>Trình duyệt của bạn chỉ lưu lựa chọn ngôn ngữ. Phông chữ được tải từ Google Fonts.</p><h2>3. Nội dung mẫu</h2><p>Các trận spar, giám khảo và lịch rảnh đều là hư cấu. Thông tin giải đấu có thể đã cũ; hãy kiểm tra với ban tổ chức.</p><h2>4. Không liên kết</h2><p>Dự án này không liên kết với Debatium (debatium.org) và không được Debatium bảo trợ. Giao diện được dựng lại từ trang đó cho mục đích học tập.</p>"
+  "legal": "<h1>DEBATIOM</h1><h2>Điều khoản của bản demo</h2><hr><h2>1. Đây là gì</h2><p>Debatiom là một dự án học tập về giao diện web. Trang này không cung cấp dịch vụ thật.</p><h2>2. Dữ liệu</h2><p>Khi bạn đăng ký, thông tin bạn nhập được lưu trong cơ sở dữ liệu trên máy tính đang chạy trang này. Mật khẩu được mã hóa một chiều trước khi lưu. Quản trị viên của trang xem được thông tin của bạn, trừ mật khẩu. Vui lòng không dùng lại mật khẩu của trang khác.</p><p>Trình duyệt của bạn lưu lựa chọn ngôn ngữ và một cookie đăng nhập. Phông chữ được tải từ Google Fonts.</p><h2>3. Nội dung mẫu</h2><p>Các trận spar sắp tới và lịch rảnh của giám khảo là dữ liệu mẫu hư cấu. Lịch sử spar đến từ cơ sở dữ liệu của dự án. Thông tin giải đấu có thể đã cũ; hãy kiểm tra với ban tổ chức.</p><h2>4. Không liên kết</h2><p>Dự án này không liên kết với Debatium (debatium.org) và không được Debatium bảo trợ. Giao diện được dựng lại từ trang đó cho mục đích học tập.</p>"
  },
  "en": {
   "nav": {
@@ -1066,7 +1066,7 @@ const COPY = {
     }
    ]
   },
-  "legal": "<h1>DEBATIOM</h1><h2>Demo terms</h2><hr><h2>1. What this is</h2><p>Debatiom is a study project about web interfaces. It does not provide a real service.</p><h2>2. Data</h2><p>There is no server. The login and register forms only check what you type; nothing is sent or saved. Please do not enter a real password.</p><p>Your browser stores only your language choice. Fonts load from Google Fonts.</p><h2>3. Sample content</h2><p>The spars, judges and availability are fictional. Tournament details may be out of date; check with the organisers.</p><h2>4. No affiliation</h2><p>This project is not affiliated with or endorsed by Debatium (debatium.org). Its interface was rebuilt from that site for study.</p>"
+  "legal": "<h1>DEBATIOM</h1><h2>Demo terms</h2><hr><h2>1. What this is</h2><p>Debatiom is a study project about web interfaces. It does not provide a real service.</p><h2>2. Data</h2><p>When you sign up, what you enter is saved in a database on the computer running this site. Your password is scrambled before it is saved. The site's admins can see your details, but not your password. Please do not reuse a password from another site.</p><p>Your browser stores your language choice and a sign-in cookie. Fonts load from Google Fonts.</p><h2>3. Sample content</h2><p>The upcoming spars and judge availability are fictional samples. The spar history comes from the project's database. Tournament details may be out of date; check with the organisers.</p><h2>4. No affiliation</h2><p>This project is not affiliated with or endorsed by Debatium (debatium.org). Its interface was rebuilt from that site for study.</p>"
  }
 };
 
