@@ -340,7 +340,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(see('guest'), [('S0002', 1)])
         self.assertEqual(see('d1'), [('S0002', 1), ('S0001', 1)])
         self.assertEqual(see('d2'), [('S0003', 1), ('S0002', 1)])
-        self.assertEqual(see('guest', '?all=1'), [('S0003', 1), ('S0002', 1), ('S0001', 1)])
+        for query in ('?all=1', '?all=1&path=spars'):  # the rewrite in vercel.json adds the path
+            self.assertEqual(see('guest', query), [('S0003', 1), ('S0002', 1), ('S0001', 1)])
 
     def test_two_people_cannot_take_the_last_seat(self):
         who = self.people(9, 0)

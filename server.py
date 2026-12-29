@@ -637,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, profile(db, user))
             expire(db)
             if path == '/api/spars':
-                return self.send(200, spars(db, user, everything=url.query == 'all=1'))
+                return self.send(200, spars(db, user, everything=parse_qs(url.query).get('all') == ['1']))
             if path == '/api/wallet':
                 return self.send(200, wallet(db, user))
             if path == '/api/stats':
