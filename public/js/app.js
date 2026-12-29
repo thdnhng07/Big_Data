@@ -123,7 +123,7 @@ async function loadSpars(whole = home.tab === 'history' && !!$('#home-search')) 
   }
   redrawSpars();
 }
-/* The server forgets sign-ins when it restarts, and coins change when a spar is confirmed. */
+/* Sign-ins end after 7 days, and coins change when a spar is confirmed. */
 function updateMe(user) {
   const changed = me?.id !== user?.id || me?.role !== user?.role;
   me = user;
@@ -675,9 +675,9 @@ function bars({ column, values }) {
 }
 function dataHtml(x) {
   const d = db().data, i = lang === 'vi' ? 0 : 1, day = s => new Intl.DateTimeFormat(locale(), { dateStyle: 'long' }).format(new Date(s.replace(' ', 'T')));
-  return `<p class="data-intro">${fill(d.intro, { from: day(x.period[0]), to: day(x.period[1]) })}</p>
-    <section class="data-card"><h2>${d.numbers}</h2><div class="table-wrap" tabindex="0" role="region" aria-label="${d.numbers}"><table class="numbers"><thead><tr>${['measure', 'count', 'min', 'median', 'mean', 'max'].map(k => `<th scope="col">${d[k]}</th>`).join('')}</tr></thead>
-      <tbody>${Object.entries(x.numbers).map(([k, n]) => `<tr><th scope="row">${d.measures[k]}</th>${['count', 'min', 'median', 'mean', 'max'].map(c => `<td>${num(n[c], n.max < 200 ? 1 : 0)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>
+  return `<p class="data-intro">${x.period.every(Boolean) ? fill(d.intro, { from: day(x.period[0]), to: day(x.period[1]) }) : d.introNew}</p>
+    ${Object.keys(x.numbers).length ? `<section class="data-card"><h2>${d.numbers}</h2><div class="table-wrap" tabindex="0" role="region" aria-label="${d.numbers}"><table class="numbers"><thead><tr>${['measure', 'count', 'min', 'median', 'mean', 'max'].map(k => `<th scope="col">${d[k]}</th>`).join('')}</tr></thead>
+      <tbody>${Object.entries(x.numbers).map(([k, n]) => `<tr><th scope="row">${d.measures[k]}</th>${['count', 'min', 'median', 'mean', 'max'].map(c => `<td>${num(n[c], n.max < 200 ? 1 : 0)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>` : ''}
     ${DICTIONARY.map(({ table, about, columns }) => `<section class="data-card"><div class="between"><h2>${table}</h2><span class="tag">${fill(d.rows, { n: num(x.counts[table]) })}</span></div><p>${about[i]}</p>
       <div class="bars-grid">${x.groups.filter(g => g.table === table && g.values.length).map(bars).join('')}</div>
       <details><summary>${fill(d.columns, { n: columns.length })}</summary><div class="table-wrap"><table><thead><tr><th scope="col">${d.column}</th><th scope="col">${d.key}</th><th scope="col">${d.meaning}</th></tr></thead>
@@ -704,7 +704,7 @@ async function refreshAdmin() {
     html = `<p class="meta">${fill(a.total, { n: num(x.total) })}</p>${x.rows.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="${admin.table}"><table><thead><tr>${x.columns.map(c => `<th scope="col">${c}</th>`).join('')}</tr></thead>
       <tbody>${x.rows.map(row => `<tr>${row.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : `<p class="empty">${a.none}</p>`}${pager('admin-page', x.page, x.pages)}`;
   } catch (e) {
-    /* The server forgets sign-ins when it restarts. */
+    /* Sign-ins end after 7 days. */
     if (e.message === 'forbidden') { me = null; render(); return; }
     html = `<p class="empty">${errorText(e)}</p>`;
   }

@@ -1,4 +1,5 @@
 # Holds names, emails and password hashes: never commit it.
 debatiom.db*
+debatiom-online.db*
 __pycache__/
 .DS_Store

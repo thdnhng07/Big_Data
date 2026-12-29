@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,8 +24,10 @@ class ServerTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        real, server.DB = server.DB, Path(folder.name) / 'test.db'
-        self.addCleanup(setattr, server, 'DB', real)
+        # TURSO_URL is cleared so that the tests can never reach the real online database.
+        patch = mock.patch.multiple(server, DB=Path(folder.name) / 'test.db', TURSO_URL=None, HOSTED=False)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.db = server.connect()
         self.addCleanup(self.db.close)
         self.db.executescript((server.ROOT / 'schema.sql').read_text())
@@ -71,6 +74,28 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.call('GET', '/api/me', cookie=other + cookie)[1]['role'], 'Debater', other)
         self.call('POST', '/api/logout', {}, cookie)
         self.assertIsNone(self.call('GET', '/api/me', cookie=cookie)[1])
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM Session').fetchone()[0], 1)  # the one from signing up stays
+
+    def test_sign_ins_are_saved_hashed_and_end(self):
+        self.call('POST', '/api/register', DEBATER)
+        token = self.cookie.removeprefix('session=')
+        saved = tuple(self.db.execute('SELECT * FROM Session').fetchone())
+        self.assertNotIn(token, saved)
+        self.assertEqual(saved[1:3], ('D0001', None))
+        self.assertIsNone(self.call('GET', '/api/me', cookie=f'session={saved[0]}')[1])  # the saved hash is no key
+        self.at(days=6)
+        self.assertEqual(self.call('GET', '/api/me', cookie=f'session={token}')[1]['id'], 'D0001')
+        self.at(days=8)
+        self.assertIsNone(self.call('GET', '/api/me', cookie=f'session={token}')[1])
+
+    def test_hosted_on_vercel(self):
+        with mock.patch.object(server, 'HOSTED', True):
+            with self.assertRaisesRegex(RuntimeError, 'TURSO_DATABASE_URL'):  # never a file there: it would be lost
+                server.connect()
+            connect = server.connect
+            with mock.patch.object(server, 'connect', lambda: connect(server.DB)):
+                self.assertEqual(self.call('POST', '/api/register', DEBATER, Host='debatiom.vercel.app')[0], 200)  # not only localhost
+        self.assertLess(abs(server.clock() - (datetime.now(server.timezone.utc).replace(tzinfo=None) + timedelta(hours=7))), timedelta(seconds=5))
 
     @unittest.skipUnless(server.bcrypt, 'needs bcrypt')
     def test_imported_accounts_sign_in_with_their_bcrypt_password(self):
@@ -100,7 +125,7 @@ class ServerTest(unittest.TestCase):
 
     def test_private_files_and_foreign_hosts_are_refused(self):
         self.assertEqual(self.call('GET', '/')[0], 200)
-        for path in ('/debatiom.db', '/server.py', '/js/../server.py', '/js/%2e%2e/server.py', '/.git/config'):
+        for path in ('/debatiom.db', '/server.py', '/../server.py', '/js/../../server.py', '/js/%2e%2e/%2e%2e/server.py', '/.git/config'):
             self.assertEqual(self.call('GET', path)[0], 404, path)
         self.assertEqual(self.call('GET', '/api/stats', Host='evil.example')[0], 403)
         self.assertEqual(self.call('POST', '/api/login', {}, **{'Content-Type': 'text/plain'})[0], 415)
@@ -130,6 +155,9 @@ class ServerTest(unittest.TestCase):
 
 
     # ---------- spar rooms and coins ----------
+    def sign_in(self, token, user=None, admin=None, expires='2999-01-01 00:00:00'):
+        self.db.execute('INSERT INTO Session VALUES (?,?,?,?)', [server.token_hash(token), user, admin, expires])
+
     def people(self, debaters, judges=1):
         """Signed-in cookies: d1, d2, ... and j1, ... Signing up is slow on purpose, so these skip the password."""
         out = {}
@@ -138,8 +166,7 @@ class ServerTest(unittest.TestCase):
                 key, user = f'{letter.lower()}{n}', f'{letter}{n:04d}'
                 self.db.execute('INSERT INTO "User" VALUES (?,?,?,?,?,?,?,?)', [user, key, key, f'{key}@example.com', 'x', role, 'Hue', '2026-01-01 00:00:00'])
                 self.db.execute(f'INSERT INTO {role} VALUES ({",".join("?" * (len(extra) + 1))})', [user, *extra])
-                server.SESSIONS[key] = {'id': user, 'name': key, 'role': role}
-                self.addCleanup(server.SESSIONS.pop, key)
+                self.sign_in(key, user)
                 out[key] = f'session={key}'
         return out
 
@@ -147,14 +174,14 @@ class ServerTest(unittest.TestCase):
         """Moves the server's clock."""
         class Clock(datetime):
             @classmethod
-            def now(cls):
-                real = datetime.now() + timedelta(**later)
+            def now(cls, tz=None):
+                real = datetime.now(tz) + timedelta(**later)
                 return cls(*real.timetuple()[:6])
         self.addCleanup(setattr, server, 'datetime', server.datetime)
         server.datetime = Clock
 
     def room(self, cookie, fee='Free', start=5, hours=2, **change):
-        begin = datetime.now() + timedelta(hours=start)
+        begin = server.clock() + timedelta(hours=start)
         return self.call('POST', '/api/spars', {'feeMode': fee, 'language': 'English', 'motionType': 'Prepared', 'motionTopic': 'Society',
                          'start': f'{begin:%Y-%m-%dT%H:%M}', 'end': f'{begin + timedelta(hours=hours):%Y-%m-%dT%H:%M}', **change}, cookie)
 
@@ -181,8 +208,8 @@ class ServerTest(unittest.TestCase):
 
     def test_admins_cannot_take_part(self):
         self.people(0)
-        server.SESSIONS['boss'] = {'id': None, 'name': 'boss', 'role': 'Admin'}
-        self.addCleanup(server.SESSIONS.pop, 'boss')
+        self.db.execute("INSERT INTO Admin VALUES ('boss', 'x')")
+        self.sign_in('boss', admin='boss')
         self.assertEqual(self.room('session=boss')[0], 403)
         self.assertEqual(self.act('join', 'session=boss'), 'forbidden')
         self.assertEqual(self.call('POST', '/api/top-up', {'coins': 50, 'method': 'BankApp'}, 'session=boss')[0], 403)
@@ -333,6 +360,7 @@ class ServerTest(unittest.TestCase):
         self.db.execute('DROP INDEX bookings_by_debater')
         self.db.execute('DROP INDEX bookings_by_judge')
         who = self.people(1)
+        self.db.execute('DROP TABLE Session')
         self.db.execute("INSERT INTO Spar_Details VALUES ('S0001','Confirmed','Free','2026-01-01 10:00:00','2026-01-01 11:00:00',0,'English','Prepared','Society',NULL,NULL)")
         self.db.execute("INSERT INTO Spar_Booking VALUES ('B00001','S0001','J0001',NULL,1,'Accepted','2026-01-01 09:00:00',NULL,NULL,NULL,NULL)")
         backup = server.upgrade(self.db)
@@ -340,6 +368,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(server.upgrade(self.db))  # only once
         self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'bookings_by_%' ORDER BY 1"), [('bookings_by_debater',), ('bookings_by_judge',)])
+        self.sign_in('d1', 'D0001')
         self.assertEqual(self.room(who['d1'])[1]['spar'], 'S0002')
         self.assertEqual(self.rows('SELECT Spar_ID, Spar_Status FROM Spar_Details'), [('S0001', 'Confirmed'), ('S0002', None)])
         with self.assertRaises(sqlite3.IntegrityError):
@@ -376,7 +405,7 @@ class ServerTest(unittest.TestCase):
 
     # ---------- front end ----------
     def test_the_pages_show_the_same_rules_as_the_server(self):
-        app, text = ((server.ROOT / 'js' / name).read_text() for name in ('app.js', 'db-content.js'))
+        app, text = ((server.PUBLIC / 'js' / name).read_text() for name in ('app.js', 'db-content.js'))
         for name in ('MAX_DEBATERS', 'FEE', 'PACKS', 'COIN_VND'):
             self.assertEqual(ast.literal_eval(re.search(rf'\b{name} = (\[.*?\]|\d+)', app)[1]), getattr(server, name), name)
         block = re.search(r'const CHOICES = \{\n(.*?)\n\};', text, re.S)[1]

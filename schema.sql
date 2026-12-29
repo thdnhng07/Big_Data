@@ -1,4 +1,4 @@
--- The 7 tables of the ERD, in its column order, plus Admin (not in the ERD).
+-- The 7 tables of the ERD, in its column order, plus Admin and Session (not in the ERD).
 -- Times are text: YYYY-MM-DD HH:MM:SS. "User" and "Transaction" are quoted because SQL reserves them.
 
 CREATE TABLE "User" (
@@ -99,4 +99,13 @@ CREATE TABLE Site_Visit (
 CREATE TABLE Admin (
   Username      TEXT PRIMARY KEY COLLATE NOCASE,
   Password_Hash TEXT NOT NULL
+);
+
+-- Who is signed in. Holds a hash of the browser's token, never the token.
+CREATE TABLE Session (
+  Token_Hash     TEXT PRIMARY KEY,
+  User_ID        TEXT REFERENCES "User" (User_ID) ON DELETE CASCADE,
+  Admin_Username TEXT COLLATE NOCASE REFERENCES Admin (Username) ON DELETE CASCADE,
+  Expires_At     TEXT NOT NULL,
+  CHECK ((User_ID IS NULL) <> (Admin_Username IS NULL))
 );

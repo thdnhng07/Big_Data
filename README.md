@@ -29,14 +29,42 @@ python3 -m unittest
 ```
 
 - `server.py` – web server, import, sign-up and sign-in, spar rooms and coins
-- `schema.sql` – the 7 tables of the ERD with their rules, plus `Admin`
+- `api/index.py`, `vercel.json`, `requirements.txt` – run `server.py` on Vercel
+- `schema.sql` – the 7 tables of the ERD with their rules, plus `Admin` and `Session`
 - `test_server.py` – tests, run on a temporary database
-- `index.html` – page shell
-- `css/style.css` – all styles
-- `js/app.js` – hash router, pages and interactions
-- `js/content.js` – Vietnamese and English text, tournament list
-- `js/db-content.js` – text for accounts, spars, coins, the Data page and the Admin page, and the data dictionary
-- `js/mock.js` – invented judge slots, labelled as samples
+- `public/index.html` – page shell
+- `public/css/style.css` – all styles
+- `public/js/app.js` – hash router, pages and interactions
+- `public/js/content.js` – Vietnamese and English text, tournament list
+- `public/js/db-content.js` – text for accounts, spars, coins, the Data page and the Admin page, and the data dictionary
+- `public/js/mock.js` – invented judge slots, labelled as samples
+
+## Run it on Vercel
+
+Vercel publishes `public/` and runs `server.py` through `api/index.py` for every `/api/` request. It cannot keep a database file, so the data is in [Turso](https://turso.tech), which works like SQLite.
+
+1. Create an empty database, so no personal data leaves your computer. Turso needs WAL mode:
+
+   ```bash
+   sqlite3 debatiom-online.db < schema.sql
+   ```
+
+   ```bash
+   sqlite3 debatiom-online.db "PRAGMA journal_mode = WAL"
+   ```
+
+2. Add an admin account to it:
+
+   ```bash
+   python3 -c "import server; server.DB = server.ROOT / 'debatiom-online.db'; server.main()" --create-admin
+   ```
+
+3. Import `debatiom-online.db` into a Turso database in Tokyo. `vercel.json` runs the server in Tokyo (`hnd1`) too, because every page makes several queries. If the database is elsewhere, change `regions` to match.
+4. In the Vercel project, set the environment variables `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`, then deploy again.
+
+The online database and `debatiom.db` are separate: changes in one do not reach the other. Times are always Vietnam time. Sign-ins last 7 days.
+
+## How it works
 
 Routes: `#/`, `#/spars`, `#/spar/S0001`, `#/top-up`, `#/spar-booking`, `#/tournaments`, `#/sparnow`, `#/login`, `#/register`, `#/forgot-password`, `#/terms`, `#/privacy`, `#/data`, `#/admin`.
 
@@ -50,6 +78,6 @@ An empty `Spar_Status` means the spar is open. Databases made before spar rooms 
 
 The database is the local file `debatiom.db`. It holds names, emails and password hashes, so git ignores it: do not commit it. New sign-ups are saved there, not in the Google Sheet. To import again, move or delete that file first, which also removes the new sign-ups and admins.
 
-Not included: Google sign-in, emails and other notifications, real payments, booking judge slots and visit tracking. The server only accepts connections from this computer and is not ready to be put online.
+Not included: Google sign-in, emails and other notifications, real payments, booking judge slots and visit tracking. On your computer, the server only accepts connections from that computer.
 
-The logo, mascot, avatar, coin and tournament posters are placeholders: overwrite the SVG files in `assets/` with your own. Contact details are placeholders too. The interface design, most interface text and the tournament information come from the original site and belong to their owners. This project is not affiliated with Debatium. Get permission, or replace that content, before deploying it.
+The logo, mascot, avatar, coin and tournament posters are placeholders: overwrite the SVG files in `public/assets/` with your own. Contact details are placeholders too. The interface design, most interface text and the tournament information come from the original site and belong to their owners. This project is not affiliated with Debatium. Get permission, or replace that content, before deploying it.

@@ -1,4 +1,4 @@
-"""Debatiom server: serves the site and its SQLite database, on this computer only.
+"""Debatiom server. On this computer it serves the site and a SQLite file. On Vercel, api/index.py uses it for /api/ and the data is in Turso.
 
   python3 server.py --import "<Google Sheet link or .xlsx file>"   fill the database (once)
   python3 server.py --create-admin                                 add an admin account
@@ -11,12 +11,13 @@ import hmac
 import io
 import json
 import mimetypes
+import os
 import re
 import secrets
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -28,7 +29,12 @@ except ImportError:
     bcrypt = None
 
 ROOT = Path(__file__).resolve().parent
+PUBLIC = ROOT / 'public'
 DB = ROOT / 'debatiom.db'
+TURSO_URL = os.environ.get('TURSO_DATABASE_URL')  # when set, the data is in Turso instead of DB
+HOSTED = bool(os.environ.get('VERCEL'))
+VIETNAM = timezone(timedelta(hours=7))  # no daylight saving time
+SESSION_LASTS = timedelta(days=7)
 # Parents before children, so foreign keys hold while importing.
 TABLES = ['User', 'Debater', 'Judge', 'Spar_Details', 'Spar_Booking', 'Transaction', 'Site_Visit']
 PAGE = 25
@@ -64,12 +70,22 @@ class Refused(Exception):
         self.code, self.status = code, status
 
 
+def clock():
+    """The time in Vietnam, wherever the server is."""
+    return datetime.now(VIETNAM).replace(tzinfo=None)
+
+
 def connect(path=None):
-    db = sqlite3.connect(path or DB, isolation_level=None)
-    db.row_factory = sqlite3.Row
+    if TURSO_URL and not path:
+        import turso_serverless  # only needed with Turso
+        db = turso_serverless.connect(TURSO_URL, auth_token=os.environ.get('TURSO_AUTH_TOKEN'), isolation_level=None)
+        db.row_factory = turso_serverless.Row
+    elif HOSTED and not path:
+        raise RuntimeError('TURSO_DATABASE_URL is not set, and files saved on Vercel are lost')
+    else:
+        db = sqlite3.connect(path or DB, isolation_level=None)
+        db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys = ON')
-    # SQLite's own lower() only changes A-Z, so a search for "đ" would miss "Đ".
-    db.create_function('lower', 1, lambda value: value.lower() if isinstance(value, str) else value, deterministic=True)
     return db
 
 
@@ -87,7 +103,12 @@ def writing(db):
 
 def upgrade(db):
     """Databases made before spar rooms do not allow an empty Spar_Status. Rebuilds that table, after a backup.
-    Also adds the indexes that older databases lack."""
+    Also adds the indexes and the Session table that older databases lack."""
+    with closing(sqlite3.connect(':memory:')) as fresh:
+        fresh.executescript((ROOT / 'schema.sql').read_text())
+        tables = dict(fresh.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall())
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'Session'").fetchone():
+        db.execute(tables['Session'])
     for column in ('Debater', 'Judge'):
         db.execute(f'CREATE INDEX IF NOT EXISTS bookings_by_{column.lower()} ON Spar_Booking ({column}_ID)')
     status = next(c for c in db.execute('PRAGMA table_info(Spar_Details)') if c['name'] == 'Spar_Status')
@@ -99,12 +120,9 @@ def upgrade(db):
     backup.touch(0o600)
     with closing(sqlite3.connect(backup)) as copy:
         db.backup(copy)
-    with closing(sqlite3.connect(':memory:')) as fresh:
-        fresh.executescript((ROOT / 'schema.sql').read_text())
-        table = fresh.execute("SELECT sql FROM sqlite_master WHERE name = 'Spar_Details'").fetchone()[0]
     db.execute('PRAGMA foreign_keys = OFF')  # the bookings and transactions point at this table while it is replaced
     with writing(db):
-        db.execute(table.replace('Spar_Details', 'Spar_Details_new', 1))
+        db.execute(tables['Spar_Details'].replace('Spar_Details', 'Spar_Details_new', 1))
         db.execute('INSERT INTO Spar_Details_new SELECT * FROM Spar_Details')
         db.execute('DROP TABLE Spar_Details')
         db.execute('ALTER TABLE Spar_Details_new RENAME TO Spar_Details')
@@ -237,7 +255,7 @@ def register(db, data):
         last = db.execute('SELECT MAX(CAST(SUBSTR(User_ID, 2) AS INTEGER)) FROM "User" WHERE User_Type = ?', [role]).fetchone()[0]
         user_id = f'{role[0]}{(last or 0) + 1:04d}'
         db.execute('INSERT INTO "User" VALUES (?,?,?,?,?,?,?,?)',
-                   [user_id, name, username, email, hashed, role, city, clean(datetime.now())])
+                   [user_id, name, username, email, hashed, role, city, clean(clock())])
         db.execute(f'INSERT INTO {role} VALUES ({",".join("?" * (len(details) + 1))})', [user_id, *details])
     return {'id': user_id, 'name': name, 'role': role}
 
@@ -262,6 +280,34 @@ def create_admin(db, username, password):
     if db.execute('SELECT 1 FROM Admin WHERE Username = ?', [username]).fetchone():
         raise ValueError('That admin already exists.')
     db.execute('INSERT INTO Admin VALUES (?, ?)', [username, hash_password(password)])
+
+
+def token_hash(token):
+    """Only this is saved, so nobody can sign in with what is in the database."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def start_session(db, user):
+    token, now = secrets.token_urlsafe(32), clock()
+    db.execute('DELETE FROM Session WHERE Expires_At <= ?', [clean(now)])
+    db.execute('INSERT INTO Session VALUES (?,?,?,?)',
+               [token_hash(token), user['id'], user['name'] if user['role'] == 'Admin' else None, clean(now + SESSION_LASTS)])
+    return token
+
+
+def end_session(db, token):
+    if token:
+        db.execute('DELETE FROM Session WHERE Token_Hash = ?', [token_hash(token)])
+
+
+def signed_in(db, token):
+    row = token and db.execute('''SELECT s.User_ID, s.Admin_Username, u.Full_Name, u.User_Type FROM Session s LEFT JOIN "User" u ON u.User_ID = s.User_ID
+        WHERE s.Token_Hash = ? AND s.Expires_At > ?''', [token_hash(token), clean(clock())]).fetchone()
+    if not row:
+        return None
+    if row['Admin_Username']:
+        return {'id': None, 'name': row['Admin_Username'], 'role': 'Admin'}
+    return {'id': row['User_ID'], 'name': row['Full_Name'], 'role': row['User_Type']}
 
 
 def profile(db, user):
@@ -302,7 +348,7 @@ def top_up(db, user, data):
     coins, method = data.get('coins'), choice(data, 'method')
     if type(coins) is not int or coins not in PACKS:
         raise Refused('invalid')
-    now = datetime.now()
+    now = clock()
     with writing(db):
         prefix = f'DEMO{now:%y%m%d}'  # payments in the sheet start with PAY
         today = db.execute('SELECT COUNT(*) FROM "Transaction" WHERE Payment_Reference LIKE ?', [prefix + '%']).fetchone()[0]
@@ -332,10 +378,10 @@ def close(db, spar_id, reason):
 def expire(db):
     """Cancels spars that reached their start time without enough people. Runs before every read and change, so no timer is needed."""
     late = "SELECT Spar_ID FROM Spar_Details WHERE Spar_Status IS NULL AND Start_Time <= ?"
-    if not db.execute(late, [clean(datetime.now())]).fetchone():
+    if not db.execute(late, [clean(clock())]).fetchone():
         return
     with writing(db):
-        for (spar_id,) in db.execute(late, [clean(datetime.now())]).fetchall():
+        for (spar_id,) in db.execute(late, [clean(clock())]).fetchall():
             judges, debaters = accepted(db, spar_id)
             close(db, spar_id, 'TooFewDebaters' if judges else 'NoJudge' if debaters >= MIN_DEBATERS else 'NoJudgeTooFewDebaters')
 
@@ -389,7 +435,7 @@ def moment(data, key):
 
 def create_spar(db, user, data):
     fee_mode, language, motion_type, topic = (choice(data, k) for k in ('feeMode', 'language', 'motionType', 'motionTopic'))
-    start, end, now = moment(data, 'start'), moment(data, 'end'), datetime.now()
+    start, end, now = moment(data, 'start'), moment(data, 'end'), clock()
     if start < now + CREATE_AHEAD:
         raise Refused('too_soon')
     if not timedelta(0) < end - start <= timedelta(days=1):
@@ -415,7 +461,7 @@ def find_spar(db, data):
 def join_spar(db, user, data):
     method = 'InviteLink' if data.get('invited') is True else 'Search'
     with writing(db):
-        spar, now = find_spar(db, data), datetime.now()
+        spar, now = find_spar(db, data), clock()
         if db.execute(f"SELECT 1 FROM Spar_Booking WHERE Spar_ID = ? AND {user['role']}_ID = ?", [spar['Spar_ID'], user['id']]).fetchone():
             raise Refused('joined_before', 409)
         problem = blocker(db, user, spar, now)
@@ -479,7 +525,7 @@ ACTIONS = {'/api/spars': create_spar, '/api/join': join_spar, '/api/leave': leav
 def spars(db, user, everything=False):
     """Upcoming spars and the person's own, or every spar. Newest first, with the accepted people and what the
     signed-in person can do. No contact details."""
-    now, people, mine = datetime.now(), {}, {}
+    now, people, mine = clock(), {}, {}
     wanted, args = 'SELECT Spar_ID FROM Spar_Details', []
     if not everything:
         wanted, args = f"{wanted} WHERE Start_Time > ? AND Spar_Status IS NOT 'Cancelled'", [clean(now)]
@@ -535,7 +581,7 @@ def stats(db):
             f'SELECT {column}, COUNT(*) FROM "{table}" WHERE {column} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1')]}
             for table, columns in GROUPS for column in columns],
         'numbers': numbers,
-        'period': list(db.execute('SELECT MIN(Visit_Start), (SELECT MAX(Start_Time) FROM Spar_Details WHERE Start_Time <= ?) FROM Site_Visit', [clean(datetime.now())]).fetchone()),
+        'period': list(db.execute('SELECT MIN(Visit_Start), (SELECT MAX(Start_Time) FROM Spar_Details WHERE Start_Time <= ?) FROM Site_Visit', [clean(clock())]).fetchone()),
     }
 
 
@@ -543,20 +589,22 @@ def admin_table(db, table, query, page):
     if table not in TABLES:
         raise Refused('not_found', 404)
     columns = [c['name'] for c in db.execute(f'PRAGMA table_info("{table}")') if c['name'] != 'Password_Hash']
-    where = ' OR '.join(f"instr(lower({c}), lower(?)) > 0" for c in columns)
-    args = [query] * len(columns)
-    total = db.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}' if query else f'SELECT COUNT(*) FROM "{table}"', args if query else []).fetchone()[0]
+    if query:
+        # Searched here because SQLite's own lower() only changes A-Z, so a search for "đ" would miss "Đ".
+        found = [row for row in db.execute(f'SELECT {",".join(columns)} FROM "{table}" ORDER BY 1')
+                 if any(query.lower() in str(value).lower() for value in row if value is not None)]
+        total = len(found)
+    else:
+        total = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
     pages = max(1, -(-total // PAGE))
     page = min(max(1, page), pages)
-    rows = db.execute(f'SELECT {",".join(columns)} FROM "{table}" {"WHERE " + where if query else ""} ORDER BY 1 LIMIT {PAGE} OFFSET {(page - 1) * PAGE}',
-                      args if query else []).fetchall()
+    start = (page - 1) * PAGE
+    rows = found[start:start + PAGE] if query else db.execute(
+        f'SELECT {",".join(columns)} FROM "{table}" ORDER BY 1 LIMIT {PAGE} OFFSET {start}').fetchall()
     return {'columns': columns, 'rows': [list(r) for r in rows], 'total': total, 'page': page, 'pages': pages}
 
 
 # ---------- web ----------
-SESSIONS = {}  # shortcut: kept in memory, so a restart signs everyone out; use a table if the site is ever hosted
-
-
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.answer(self.get)
@@ -567,8 +615,8 @@ class Handler(BaseHTTPRequestHandler):
     def answer(self, action):
         self.new_cookie = None
         try:
-            # Another website must not reach this server by pointing its own name at 127.0.0.1.
-            if self.headers.get('Host', '').rsplit(':', 1)[0] not in ('localhost', '127.0.0.1'):
+            # Another website must not reach this server by pointing its own name at 127.0.0.1. Vercel only passes on its own site names.
+            if not HOSTED and self.headers.get('Host', '').rsplit(':', 1)[0] not in ('localhost', '127.0.0.1'):
                 raise Refused('forbidden', 403)
             action(urlsplit(self.path))
         except Refused as error:
@@ -583,8 +631,8 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(url.path)
         if not path.startswith('/api/'):
             return self.static(path)
-        user = SESSIONS.get(self.token())
         with closing(connect()) as db:
+            user = signed_in(db, self.token())
             if path == '/api/me':
                 return self.send(200, profile(db, user))
             expire(db)
@@ -617,16 +665,17 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise Refused('invalid')
         if url.path == '/api/logout':
-            SESSIONS.pop(self.token(), None)
-            self.new_cookie = 'session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+            with closing(connect()) as db:
+                end_session(db, self.token())
+            self.set_cookie('', '; Max-Age=0')
             return self.send(200, None)
         if url.path in ACTIONS:
-            user = SESSIONS.get(self.token())
-            if not user:
-                raise Refused('signin', 401)
-            if user['role'] == 'Admin':
-                raise Refused('forbidden', 403)
             with closing(connect()) as db:
+                user = signed_in(db, self.token())
+                if not user:
+                    raise Refused('signin', 401)
+                if user['role'] == 'Admin':
+                    raise Refused('forbidden', 403)
                 expire(db)
                 spar = ACTIONS[url.path](db, user, data)
                 return self.send(200, {'spar': spar, 'me': profile(db, user)})
@@ -636,11 +685,12 @@ class Handler(BaseHTTPRequestHandler):
         with closing(connect()) as db:
             user = action(db, data)
             shown = profile(db, user)
-        SESSIONS.pop(self.token(), None)
-        token = secrets.token_urlsafe(32)
-        SESSIONS[token] = user
-        self.new_cookie = f'session={token}; Path=/; HttpOnly; SameSite=Strict'
+            end_session(db, self.token())
+            self.set_cookie(start_session(db, user))
         self.send(200, shown)
+
+    def set_cookie(self, token, more=''):
+        self.new_cookie = f'session={token}; Path=/; HttpOnly; SameSite=Strict{"; Secure" if HOSTED else ""}{more}'
 
     def token(self):
         # Other sites on localhost share their cookies with this one. SimpleCookie gives up at the first one it cannot read.
@@ -649,9 +699,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def static(self, path):
         # Only the site's own files: never the database, the source or .git.
-        file = (ROOT / ('index.html' if path == '/' else path.lstrip('/'))).resolve()
-        public = file == ROOT / 'index.html' or any(file.is_relative_to(ROOT / d) for d in ('css', 'js', 'assets'))
-        if not public or not file.is_file():
+        file = (PUBLIC / ('index.html' if path == '/' else path.lstrip('/'))).resolve()
+        if not file.is_relative_to(PUBLIC) or not file.is_file():
             raise Refused('not_found', 404)
         self.send(200, file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
 
@@ -677,7 +726,7 @@ def main():
     args = parser.parse_args()
     if args.source:
         return import_sheet(args.source)
-    if not DB.exists():
+    if not TURSO_URL and not DB.exists():
         sys.exit('No database yet. Fill it first: python3 server.py --import "<Google Sheet link or .xlsx file>"')
     if args.create_admin:
         with closing(connect()) as db:
@@ -686,8 +735,10 @@ def main():
             except ValueError as error:
                 sys.exit(str(error))
         return print('Admin created. Sign in on the normal sign-in page with this username.')
-    with closing(connect()) as db:
-        backup = upgrade(db)
+    backup = None
+    if not TURSO_URL:
+        with closing(connect()) as db:
+            backup = upgrade(db)
     if backup:
         print(f'Database updated for spar rooms. The old version is kept in {backup.name}.')
     if not bcrypt:
