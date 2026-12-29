@@ -1,2 +1,2 @@
 bcrypt==5.1.0
-turso_serverless==0.1.0
+PyMySQL==1.2.4

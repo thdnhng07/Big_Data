@@ -1,8 +1,10 @@
-"""Debatiom server. On this computer it serves the site and a SQLite file. On Vercel, api/index.py uses it for /api/ and the data is in Turso.
+"""Debatiom server. On this computer it serves the whole site. On Vercel, api/index.py uses it for /api/.
+The data is in the MySQL database that DATABASE_URL names: mysql://user:password@host:port/database
 
-  python3 server.py --import "<Google Sheet link or .xlsx file>"   fill the database (once)
-  python3 server.py --create-admin                                 add an admin account
-  python3 server.py                                                run the site
+  python3 server.py --create-tables             make the empty tables (once)
+  python3 server.py --import SOURCE             or make and fill them, from a Google Sheet link, .xlsx file or old debatiom.db
+  python3 server.py --create-admin              add an admin account
+  python3 server.py                             run the site
 """
 import argparse
 import getpass
@@ -14,7 +16,8 @@ import mimetypes
 import os
 import re
 import secrets
-import sqlite3
+import sqlite3  # only to import an old debatiom.db
+import ssl
 import sys
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -23,6 +26,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
+import pymysql
+from pymysql.constants import FIELD_TYPE
+
 try:
     import bcrypt  # only the accounts imported from the sheet need it
 except ImportError:
@@ -30,8 +36,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / 'public'
-DB = ROOT / 'debatiom.db'
-TURSO_URL = os.environ.get('TURSO_DATABASE_URL')  # when set, the data is in Turso instead of DB
+DATABASE_URL = os.environ.get('DATABASE_URL', '')
 HOSTED = bool(os.environ.get('VERCEL'))
 VIETNAM = timezone(timedelta(hours=7))  # no daylight saving time
 SESSION_LASTS = timedelta(days=7)
@@ -75,61 +80,94 @@ def clock():
     return datetime.now(VIETNAM).replace(tzinfo=None)
 
 
-def connect(path=None):
-    if TURSO_URL and not path:
-        import turso_serverless  # only needed with Turso
-        db = turso_serverless.connect(TURSO_URL, auth_token=os.environ.get('TURSO_AUTH_TOKEN'), isolation_level=None)
-        db.row_factory = turso_serverless.Row
-    elif HOSTED and not path:
-        raise RuntimeError('TURSO_DATABASE_URL is not set, and files saved on Vercel are lost')
-    else:
-        db = sqlite3.connect(path or DB, isolation_level=None)
-        db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys = ON')
-    return db
+class Row(tuple):
+    """One result row: row[0], row['Column'] and dict(row) all work."""
+    names = {}
+
+    def __getitem__(self, key):
+        return super().__getitem__(self.names[key] if isinstance(key, str) else key)
+
+    def keys(self):
+        return list(self.names)
+
+
+class Cursor(pymysql.cursors.Cursor):
+    def _do_get_result(self):
+        super()._do_get_result()
+        if self._rows:
+            kind = type('Row', (Row,), {'names': {column[0]: n for n, column in enumerate(self.description)}})
+            self._rows = tuple(map(kind, self._rows))
+
+
+class Database:
+    """A MySQL connection. The queries mark values with ?, so % keeps its meaning in LIKE."""
+    def __init__(self, **options):
+        self.link = pymysql.connect(cursorclass=Cursor, **options)
+
+    def execute(self, sql, args=None):
+        cursor = self.link.cursor()
+        cursor.execute(sql.replace('?', '%s') if args else sql, args or None)
+        return cursor
+
+    def executemany(self, sql, rows):
+        self.link.cursor().executemany(sql.replace('?', '%s'), rows)
+
+    def columns(self, table):
+        return [row['Field'] for row in self.execute(f'SHOW COLUMNS FROM "{table}"')]
+
+    def close(self):
+        self.link.close()
+
+
+def connect():
+    url = urlsplit(DATABASE_URL)
+    if url.scheme != 'mysql' or not url.hostname:
+        raise RuntimeError('DATABASE_URL is not set. It looks like mysql://user:password@host:port/database')
+    if HOSTED and url.hostname.endswith('.railway.internal'):
+        raise RuntimeError("DATABASE_URL is Railway's private address, which only works inside Railway. Use MYSQL_PUBLIC_URL")
+    options = {}
+    if url.hostname not in ('localhost', '127.0.0.1'):
+        # Always encrypted. The certificate is not checked, because Railway's MySQL signs its own.
+        options['ssl'] = ssl.create_default_context()
+        options['ssl'].check_hostname, options['ssl'].verify_mode = False, ssl.CERT_NONE
+    return Database(
+        host=url.hostname, port=url.port or 3306, user=unquote(url.username or ''), password=unquote(url.password or ''),
+        database=url.path.strip('/'), charset='utf8mb4', autocommit=True, connect_timeout=10, read_timeout=30, write_timeout=30,
+        init_command="SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')",
+        # Times stay text (YYYY-MM-DD HH:MM:SS), and sums are plain numbers.
+        conv={**pymysql.converters.conversions, FIELD_TYPE.DATETIME: str, FIELD_TYPE.NEWDECIMAL: lambda v: float(v) if '.' in v else int(v)},
+        **options)
 
 
 @contextmanager
 def writing(db):
     """One change at a time, saved completely or not at all."""
-    db.execute('BEGIN IMMEDIATE')
+    # Taken before the transaction starts, so that it sees everything the previous one saved.
+    if not db.execute("SELECT GET_LOCK(CONCAT(DATABASE(), '.writing'), 15)").fetchone()[0]:
+        raise RuntimeError('the database is busy')
     try:
-        yield
-        db.execute('COMMIT')
-    except BaseException:
-        db.execute('ROLLBACK')
-        raise
+        db.execute('START TRANSACTION')
+        try:
+            yield
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            raise
+    finally:
+        db.execute("SELECT RELEASE_LOCK(CONCAT(DATABASE(), '.writing'))")
 
 
-def upgrade(db):
-    """Databases made before spar rooms do not allow an empty Spar_Status. Rebuilds that table, after a backup.
-    Also adds the indexes and the Session table that older databases lack."""
-    with closing(sqlite3.connect(':memory:')) as fresh:
-        fresh.executescript((ROOT / 'schema.sql').read_text())
-        tables = dict(fresh.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall())
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'Session'").fetchone():
-        db.execute(tables['Session'])
-    for column in ('Debater', 'Judge'):
-        db.execute(f'CREATE INDEX IF NOT EXISTS bookings_by_{column.lower()} ON Spar_Booking ({column}_ID)')
-    status = next(c for c in db.execute('PRAGMA table_info(Spar_Details)') if c['name'] == 'Spar_Status')
-    if not status['notnull']:
-        return None
-    backup = DB.with_name(DB.name + '.backup')
-    if backup.exists():
-        sys.exit(f'The database needs an update, but {backup.name} is in the way. Move that file first.')
-    backup.touch(0o600)
-    with closing(sqlite3.connect(backup)) as copy:
-        db.backup(copy)
-    db.execute('PRAGMA foreign_keys = OFF')  # the bookings and transactions point at this table while it is replaced
-    with writing(db):
-        db.execute(tables['Spar_Details'].replace('Spar_Details', 'Spar_Details_new', 1))
-        db.execute('INSERT INTO Spar_Details_new SELECT * FROM Spar_Details')
-        db.execute('DROP TABLE Spar_Details')
-        db.execute('ALTER TABLE Spar_Details_new RENAME TO Spar_Details')
-        if db.execute('PRAGMA foreign_key_check').fetchone():
-            raise sqlite3.IntegrityError('the update would break links between tables')
-    db.execute('PRAGMA foreign_keys = ON')
-    return backup
+def create_tables(db):
+    """Runs schema.sql. Its DELIMITER lines are for MySQL Workbench, and MySQL itself does not know them."""
+    end, statement = ';', ''
+    for line in (ROOT / 'schema.sql').read_text().splitlines():
+        if line.startswith('DELIMITER '):
+            end = line.split()[1]
+            continue
+        statement += line + '\n'
+        if line.endswith(end):
+            db.execute(statement.rstrip().removesuffix(end))
+            statement = ''
 
 
 # ---------- passwords ----------
@@ -157,13 +195,13 @@ def clean(value):
 
 def import_rows(db, sheets):
     """sheets: {table: [header, row, ...]}. All or nothing."""
-    db.execute('BEGIN')
+    db.execute('START TRANSACTION')
     try:
         for table in TABLES:
             if table not in sheets:
                 raise ValueError(f'the sheet has no "{table}" tab')
             header, *rows = sheets[table]
-            columns = [c['name'] for c in db.execute(f'PRAGMA table_info("{table}")')]
+            columns = db.columns(table)
             # Blank columns are only harmless after the last one: anywhere else they would shift the values.
             if list(header[:len(columns)]) != columns or any(header[len(columns):]):
                 raise ValueError(f'the columns of "{table}" do not match the ERD: expected {columns}')
@@ -183,9 +221,15 @@ def import_rows(db, sheets):
         raise
 
 
-def import_sheet(source):
-    if DB.exists():
-        sys.exit(f'{DB.name} already exists. Importing again would lose new sign-ups, so move or delete that file first.')
+def read_source(source):
+    """{table: [header, row, ...]} from a Google Sheet, an .xlsx file, or the SQLite file that older versions used."""
+    if source.endswith('.db'):
+        with closing(sqlite3.connect(f'{Path(source).resolve().as_uri()}?mode=ro', uri=True)) as old:
+            sheets = {}
+            for table in TABLES:
+                rows = old.execute(f'SELECT * FROM "{table}"')
+                sheets[table] = [[column[0] for column in rows.description], *rows]
+            return sheets
     try:
         import openpyxl
     except ImportError:
@@ -197,18 +241,19 @@ def import_sheet(source):
     else:
         data = Path(source).read_bytes()
     book = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
-    # Built under another name, so a failed import never leaves a half-filled database.
-    draft = DB.with_name(DB.name + '.new')
-    draft.unlink(missing_ok=True)
-    with closing(connect(draft)) as db:
-        db.executescript((ROOT / 'schema.sql').read_text())
-        try:
-            import_rows(db, {ws.title: list(ws.iter_rows(values_only=True)) for ws in book})
-        except (ValueError, sqlite3.Error) as error:
-            sys.exit(f'Import stopped, nothing was saved: {error}')
-        counts = {name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in TABLES}
-    draft.chmod(0o600)
-    draft.rename(DB)
+    return {ws.title: list(ws.iter_rows(values_only=True)) for ws in book}
+
+
+def import_source(db, source):
+    if not db.execute("SHOW TABLES LIKE 'User'").fetchone():
+        create_tables(db)
+    elif db.execute('SELECT 1 FROM "User" LIMIT 1').fetchone():
+        sys.exit('This database already has users, so nothing was imported.')
+    try:
+        import_rows(db, read_source(source))
+    except (ValueError, pymysql.MySQLError) as error:
+        sys.exit(f'Import stopped, nothing was saved: {error}')
+    counts = {name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in TABLES}
     print('Imported', ', '.join(f'{n} {name}' for name, n in counts.items()))
 
 
@@ -232,7 +277,7 @@ def register(db, data):
     if role not in ('Debater', 'Judge'):
         raise Refused('invalid')
     name, username, email, city = text(data, 'fullName'), text(data, 'username', 30), text(data, 'email', 254), choice(data, 'city')
-    # Only a-z: SQLite ignores case for those letters alone, so "Đạt" and "đạt" would be two people.
+    # Only a-z, digits and underscores: other letters can look the same and still be different names.
     if not re.fullmatch(r'\w{3,30}', username, re.ASCII):
         raise Refused('username_invalid')
     if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
@@ -252,7 +297,7 @@ def register(db, data):
         for column, value in (('Username', username), ('Email', email)):
             if db.execute(f'SELECT 1 FROM "User" WHERE {column} = ?', [value]).fetchone():
                 raise Refused(f'{column.lower()}_taken', 409)
-        last = db.execute('SELECT MAX(CAST(SUBSTR(User_ID, 2) AS INTEGER)) FROM "User" WHERE User_Type = ?', [role]).fetchone()[0]
+        last = db.execute('SELECT MAX(CAST(SUBSTR(User_ID, 2) AS UNSIGNED)) FROM "User" WHERE User_Type = ?', [role]).fetchone()[0]
         user_id = f'{role[0]}{(last or 0) + 1:04d}'
         db.execute('INSERT INTO "User" VALUES (?,?,?,?,?,?,?,?)',
                    [user_id, name, username, email, hashed, role, city, clean(clock())])
@@ -329,7 +374,7 @@ def held(db, debater):
 
 
 def next_id(db, table, column, letter, width):
-    last = db.execute(f'SELECT MAX(CAST(SUBSTR({column}, 2) AS INTEGER)) FROM "{table}"').fetchone()[0]
+    last = db.execute(f'SELECT MAX(CAST(SUBSTR({column}, 2) AS UNSIGNED)) FROM "{table}"').fetchone()[0]
     return f'{letter}{(last or 0) + 1:0{width}d}'
 
 
@@ -389,7 +434,7 @@ def expire(db):
 def clash(db, user, start, end, fee):
     """Why this person cannot take a spar at this time and price, or None."""
     if db.execute(f"""SELECT 1 FROM Spar_Booking b JOIN Spar_Details s USING (Spar_ID) WHERE b.{user['role']}_ID = ? AND b.Booking_Status = 'Accepted'
-            AND s.Spar_Status IS NOT 'Cancelled' AND s.Start_Time < ? AND s.End_Time > ?""", [user['id'], end, start]).fetchone():
+            AND NOT s.Spar_Status <=> 'Cancelled' AND s.Start_Time < ? AND s.End_Time > ?""", [user['id'], end, start]).fetchone():
         return 'overlap'
     if fee and user['role'] == 'Debater' and balance(db, user['id']) < held(db, user['id']) + fee:
         return 'coins'
@@ -528,7 +573,7 @@ def spars(db, user, everything=False):
     now, people, mine = clock(), {}, {}
     wanted, args = 'SELECT Spar_ID FROM Spar_Details', []
     if not everything:
-        wanted, args = f"{wanted} WHERE Start_Time > ? AND Spar_Status IS NOT 'Cancelled'", [clean(now)]
+        wanted, args = f"{wanted} WHERE Start_Time > ? AND NOT Spar_Status <=> 'Cancelled'", [clean(now)]
     member = user and user['role'] != 'Admin'
     if member:
         mine = {row['Spar_ID']: {'status': row['Booking_Status'], 'host': bool(row['Is_Host'])} for row in db.execute(
@@ -561,8 +606,8 @@ NUMBERS = [
     ('balance', 'SELECT Current_Balance FROM Debater'),
     ('years', 'SELECT Years_Experience FROM Judge'),
     ('topup', 'SELECT Amount_VND FROM "Transaction" WHERE Transaction_Type = \'Top_Up\''),
-    ('sparMinutes', 'SELECT (julianday(End_Time) - julianday(Start_Time)) * 1440 FROM Spar_Details'),
-    ('visitMinutes', 'SELECT (julianday(Last_Activity_At) - julianday(Visit_Start)) * 1440 FROM Site_Visit'),
+    ('sparMinutes', 'SELECT TIMESTAMPDIFF(SECOND, Start_Time, End_Time) / 60 FROM Spar_Details'),
+    ('visitMinutes', 'SELECT TIMESTAMPDIFF(SECOND, Visit_Start, Last_Activity_At) / 60 FROM Site_Visit'),
 ]
 
 
@@ -588,9 +633,9 @@ def stats(db):
 def admin_table(db, table, query, page):
     if table not in TABLES:
         raise Refused('not_found', 404)
-    columns = [c['name'] for c in db.execute(f'PRAGMA table_info("{table}")') if c['name'] != 'Password_Hash']
+    columns = [c for c in db.columns(table) if c != 'Password_Hash']
     if query:
-        # Searched here because SQLite's own lower() only changes A-Z, so a search for "đ" would miss "Đ".
+        # Searched here so that numbers and times match as they are shown, and "đ" finds "Đ" but not "d".
         found = [row for row in db.execute(f'SELECT {",".join(columns)} FROM "{table}" ORDER BY 1')
                  if any(query.lower() in str(value).lower() for value in row if value is not None)]
         total = len(found)
@@ -720,27 +765,32 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description='Debatiom server')
-    parser.add_argument('--import', dest='source', metavar='SHEET', help='Google Sheet link or .xlsx file to fill the database from')
+    parser.add_argument('--create-tables', action='store_true', help='make the empty tables')
+    parser.add_argument('--import', dest='source', metavar='SOURCE', help='Google Sheet link, .xlsx file or old debatiom.db to fill the database from')
     parser.add_argument('--create-admin', action='store_true')
     parser.add_argument('--port', type=int, default=8000)
     args = parser.parse_args()
-    if args.source:
-        return import_sheet(args.source)
-    if not TURSO_URL and not DB.exists():
-        sys.exit('No database yet. Fill it first: python3 server.py --import "<Google Sheet link or .xlsx file>"')
-    if args.create_admin:
-        with closing(connect()) as db:
+    try:
+        db = connect()
+    except (RuntimeError, pymysql.MySQLError) as error:
+        sys.exit(f'Cannot open the database: {error}')
+    with closing(db):
+        if args.source:
+            return import_source(db, args.source)
+        ready = db.execute("SHOW TABLES LIKE 'Session'").fetchone()
+        if args.create_tables:
+            if ready:
+                sys.exit('The tables are already there. Nothing was changed.')
+            create_tables(db)
+            return print('Tables created. Next: python3 server.py --create-admin')
+        if not ready:
+            sys.exit('This database has no tables yet. Make them first: python3 server.py --create-tables')
+        if args.create_admin:
             try:
                 create_admin(db, input('Admin username: ').strip(), getpass.getpass('Password (8+ characters, not shown): '))
             except ValueError as error:
                 sys.exit(str(error))
-        return print('Admin created. Sign in on the normal sign-in page with this username.')
-    backup = None
-    if not TURSO_URL:
-        with closing(connect()) as db:
-            backup = upgrade(db)
-    if backup:
-        print(f'Database updated for spar rooms. The old version is kept in {backup.name}.')
+            return print('Admin created. Sign in on the normal sign-in page with this username.')
     if not bcrypt:
         print('Accounts imported from the sheet cannot sign in until you run: python3 -m pip install bcrypt')
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)

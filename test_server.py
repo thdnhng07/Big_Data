@@ -1,11 +1,18 @@
-"""python3 -m unittest: sign-up, sign-in, the ERD's rules, spar rooms, coins and who may read what. Uses a temporary database."""
+"""python3 -m unittest: sign-up, sign-in, the ERD's rules, spar rooms, coins and who may read what. 
+Runs on a temporary MySQL server of its own, so MySQL must be installed. To use a running one: TEST_DATABASE_URL=mysql://user:password@127.0.0.1:3306"""
 import ast
 import http.client
 import json
+import os
 import re
+import secrets
+import shutil
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from contextlib import closing
@@ -14,23 +21,55 @@ from pathlib import Path
 
 import server
 
+MySQLError = server.pymysql.MySQLError
+MYSQL = os.environ.get('TEST_DATABASE_URL')
+
 DEBATER = {'role': 'Debater', 'fullName': 'Test Debater', 'username': 'test_debater', 'email': 'debater@example.com', 'password': 'test-pass-1',
            'city': 'Hue', 'institution': 'High School', 'experience': 'Novice', 'channel': 'Google'}
 JUDGE = {'role': 'Judge', 'fullName': 'Test Judge', 'username': 'test_judge', 'email': 'judge@example.com', 'password': 'test-pass-2',
          'city': 'Other', 'judgeLevel': 'National', 'years': '4'}
 
 
+def setUpModule():
+    global MYSQL
+    if MYSQL:
+        return
+    program = shutil.which('mysqld', path=f'/usr/local/mysql/bin:/opt/homebrew/bin:{os.environ["PATH"]}')
+    if not program:
+        raise unittest.SkipTest('MySQL is not installed')
+    folder = tempfile.TemporaryDirectory(prefix='my', dir='/tmp')  # a socket's path must be short
+    unittest.addModuleCleanup(folder.cleanup)
+    base = [program, '--no-defaults', f'--datadir={folder.name}/data', f'--log-error={folder.name}/log']
+    subprocess.run([*base, '--initialize-insecure'], check=True)
+    with socket.create_server(('127.0.0.1', 0)) as free:
+        port = free.getsockname()[1]
+    process = subprocess.Popen([*base, '--bind-address=127.0.0.1', f'--port={port}', f'--socket={folder.name}/s', '--mysqlx=OFF', '--skip-log-bin',
+                                '--innodb-flush-log-at-trx-commit=0'])
+    unittest.addModuleCleanup(process.wait)
+    unittest.addModuleCleanup(process.terminate)
+    MYSQL = f'mysql://root@127.0.0.1:{port}'
+    for _ in range(300):
+        try:
+            return socket.create_connection(('127.0.0.1', port)).close()
+        except OSError:
+            time.sleep(.1)
+    raise RuntimeError('the temporary MySQL server did not start')
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        # TURSO_URL is cleared so that the tests can never reach the real online database.
-        patch = mock.patch.multiple(server, DB=Path(folder.name) / 'test.db', TURSO_URL=None, HOSTED=False)
+        name = f'debatiom_test_{secrets.token_hex(6)}'
+        # Always a new test database, so the tests can never reach the real one.
+        patch = mock.patch.multiple(server, DATABASE_URL=f'{MYSQL}/', HOSTED=False)
         patch.start()
         self.addCleanup(patch.stop)
         self.db = server.connect()
         self.addCleanup(self.db.close)
-        self.db.executescript((server.ROOT / 'schema.sql').read_text())
+        self.db.execute(f'CREATE DATABASE {name}')
+        self.addCleanup(self.db.execute, f'DROP DATABASE {name}')
+        self.db.execute(f'USE {name}')
+        server.DATABASE_URL = f'{MYSQL}/{name}'
+        server.create_tables(self.db)
         self.web = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         threading.Thread(target=self.web.serve_forever, daemon=True).start()
         self.addCleanup(self.web.server_close)
@@ -90,12 +129,19 @@ class ServerTest(unittest.TestCase):
 
     def test_hosted_on_vercel(self):
         with mock.patch.object(server, 'HOSTED', True):
-            with self.assertRaisesRegex(RuntimeError, 'TURSO_DATABASE_URL'):  # never a file there: it would be lost
-                server.connect()
-            connect = server.connect
-            with mock.patch.object(server, 'connect', lambda: connect(server.DB)):
-                self.assertEqual(self.call('POST', '/api/register', DEBATER, Host='debatiom.vercel.app')[0], 200)  # not only localhost
+            self.assertEqual(self.call('POST', '/api/register', DEBATER, Host='debatiom.vercel.app')[0], 200)  # not only localhost
+            for url, problem in (('', 'is not set'), ('mysql://root:secret-pass@mysql.railway.internal:3306/railway', 'MYSQL_PUBLIC_URL')):
+                with mock.patch.object(server, 'DATABASE_URL', url), self.assertRaisesRegex(RuntimeError, problem) as caught:
+                    server.connect()
+                self.assertNotIn('secret-pass', str(caught.exception))
         self.assertLess(abs(server.clock() - (datetime.now(server.timezone.utc).replace(tzinfo=None) + timedelta(hours=7))), timedelta(seconds=5))
+
+    def test_a_failed_change_is_undone_and_frees_the_lock(self):
+        with self.assertRaises(ZeroDivisionError), server.writing(self.db):
+            self.db.execute("INSERT INTO Admin VALUES ('boss', 'x')")
+            1 / 0
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM Admin'), [(0,)])
+        self.assertEqual(self.call('POST', '/api/register', DEBATER)[0], 200)
 
     @unittest.skipUnless(server.bcrypt, 'needs bcrypt')
     def test_imported_accounts_sign_in_with_their_bcrypt_password(self):
@@ -103,7 +149,6 @@ class ServerTest(unittest.TestCase):
         for password in ['sheet-pass', 'mật khẩu ' * 12]:
             stored = server.bcrypt.hashpw(password.encode()[:72], server.bcrypt.gensalt(4)).decode()
             self.db.execute('UPDATE "User" SET Password_Hash = ?', [stored])
-            self.db.commit()
             for typed, status in [(password, 200), ('wrong-pass', 401), (stored, 401)]:
                 self.assertEqual(self.call('POST', '/api/login', {'email': DEBATER['username'], 'password': typed})[0], status)
 
@@ -145,12 +190,12 @@ class ServerTest(unittest.TestCase):
             'seat taken': ['B2', 'S1', None, 'D0002', 0, 'Accepted', now, None, 'Proposition', 1, None],
             'unknown spar': ['B2', 'S9', None, 'D0002', 0, 'Accepted', now, None, None, None, None],
         }.items():
-            with self.subTest(why), self.assertRaises(sqlite3.IntegrityError):
+            with self.subTest(why), self.assertRaises(MySQLError):
                 self.db.execute(booking, row)
         self.db.execute(booking, ['B2', 'S1', None, 'D0002', 0, 'Rejected', now, None, 'Proposition', 1, None])  # only accepted seats clash
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(MySQLError):
             self.db.execute("INSERT INTO Judge VALUES ('D0001', 'National', 3)")
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(MySQLError):
             self.db.execute("UPDATE \"User\" SET User_Type = 'Judge' WHERE User_ID = 'D0001'")
 
 
@@ -351,33 +396,9 @@ class ServerTest(unittest.TestCase):
         [th.start() for th in threads], [th.join() for th in threads]
         self.assertEqual(sorted(map(str, results)), ['200'] * 5 + ['full'] * 3)
 
-    def test_older_databases_are_updated_without_losing_rows(self):
-        old = re.sub(r"Spar_Status   TEXT CHECK .*", "Spar_Status   TEXT NOT NULL,", (server.ROOT / 'schema.sql').read_text())
-        self.db.close()
-        server.DB.unlink()
-        self.db = server.connect()
-        self.addCleanup(self.db.close)
-        self.db.executescript(old)
-        self.db.execute('DROP INDEX bookings_by_debater')
-        self.db.execute('DROP INDEX bookings_by_judge')
-        who = self.people(1)
-        self.db.execute('DROP TABLE Session')
-        self.db.execute("INSERT INTO Spar_Details VALUES ('S0001','Confirmed','Free','2026-01-01 10:00:00','2026-01-01 11:00:00',0,'English','Prepared','Society',NULL,NULL)")
-        self.db.execute("INSERT INTO Spar_Booking VALUES ('B00001','S0001','J0001',NULL,1,'Accepted','2026-01-01 09:00:00',NULL,NULL,NULL,NULL)")
-        backup = server.upgrade(self.db)
-        self.assertTrue(backup.exists())
-        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-        self.assertIsNone(server.upgrade(self.db))  # only once
-        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'bookings_by_%' ORDER BY 1"), [('bookings_by_debater',), ('bookings_by_judge',)])
-        self.sign_in('d1', 'D0001')
-        self.assertEqual(self.room(who['d1'])[1]['spar'], 'S0002')
-        self.assertEqual(self.rows('SELECT Spar_ID, Spar_Status FROM Spar_Details'), [('S0001', 'Confirmed'), ('S0002', None)])
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.db.execute("INSERT INTO Spar_Booking VALUES ('B9','S9','J0001',NULL,0,'Accepted','2026-01-01 09:00:00',NULL,NULL,NULL,NULL)")
-
     # ---------- import ----------
     def sheets(self):
-        sheets = {table: [[c['name'] for c in self.db.execute(f'PRAGMA table_info("{table}")')]] for table in server.TABLES}
+        sheets = {table: [self.db.columns(table)] for table in server.TABLES}
         sheets['User'].append(['D0001', 'Test Debater', 'test_debater', 'debater@example.com', 'x', 'Debater', 'Hue', datetime(2026, 1, 1, 8)])
         sheets['Debater'].append(['D0001', 'High School', 50.0, 'Novice', 'Google'])
         sheets['Transaction'].append(['T00001', 'D0001', None, 'Top_Up', 50, 50, '2026-01-01 09:00:00', 50000, 'BankApp', 'PAY1'])
@@ -403,6 +424,21 @@ class ServerTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     server.import_rows(self.db, sheets)
                 self.assertEqual(self.rows('SELECT COUNT(*) FROM "User"'), [(0,)])
+
+    def test_import_reads_an_old_sqlite_file_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = f'{folder}/debatiom.db'
+            old = sqlite3.connect(file)
+            for table, (header, *rows) in self.sheets().items():
+                old.execute(f'CREATE TABLE "{table}" ({", ".join(header)})')
+                old.executemany(f'INSERT INTO "{table}" VALUES ({",".join("?" * len(header))})', [[str(v) if isinstance(v, datetime) else v for v in row] for row in rows])
+            old.commit()
+            old.close()
+            with mock.patch('builtins.print'):
+                server.import_source(self.db, file)
+            self.assertEqual(self.rows('SELECT User_ID, Registered_At FROM "User"'), [('D0001', '2026-01-01 08:00:00')])
+            with self.assertRaises(SystemExit):
+                server.import_source(self.db, file)
 
     # ---------- front end ----------
     def test_the_pages_show_the_same_rules_as_the_server(self):

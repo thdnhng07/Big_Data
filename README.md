@@ -2,12 +2,32 @@
 
 ## Debatiom
 
-A study re-creation of the public pages of [debatium.org](https://debatium.org/) in plain HTML, CSS and JavaScript, with a small Python server and a SQLite database. No framework, no build step.
+A study re-creation of the public pages of [debatium.org](https://debatium.org/) in plain HTML, CSS and JavaScript, with a small Python server and a MySQL database. No framework, no build step.
 
-Fill the database once, from the project's Google Sheet (link sharing must be on) or an `.xlsx` copy of it. This step needs `openpyxl` (`python3 -m pip install openpyxl`):
+You need MySQL 8.4 or newer, and the Python packages:
 
 ```bash
-python3 server.py --import "<Google Sheet link or .xlsx file>"
+python3 -m pip install -r requirements.txt
+```
+
+Create an empty database in MySQL (`CREATE DATABASE debatiom`), then tell the server where it is. Never save this address in a file that git tracks, because it holds the password. In zsh this asks for it without showing it:
+
+```bash
+read -rs "DATABASE_URL?mysql://user:password@host:port/database: " && export DATABASE_URL
+```
+
+If the password has characters like `@`, `/`, `:` or `#`, write them percent-encoded (`@` is `%40`).
+
+Make the empty tables:
+
+```bash
+python3 server.py --create-tables
+```
+
+Or make and fill them, from the project's Google Sheet (link sharing must be on), an `.xlsx` copy of it, or the `debatiom.db` file of older versions. The first two need `python3 -m pip install openpyxl`:
+
+```bash
+python3 server.py --import "<Google Sheet link, .xlsx file or debatiom.db>"
 ```
 
 Create an admin account (it asks for a username and password):
@@ -16,13 +36,13 @@ Create an admin account (it asks for a username and password):
 python3 server.py --create-admin
 ```
 
-Run the site, then open http://localhost:8000. Accounts imported from the sheet can sign in only if `bcrypt` is installed (`python3 -m pip install bcrypt`):
+Run the site, then open http://localhost:8000:
 
 ```bash
 python3 server.py
 ```
 
-Run the tests:
+Run the tests. They start a temporary MySQL server of their own and never touch your database:
 
 ```bash
 python3 -m unittest
@@ -31,7 +51,7 @@ python3 -m unittest
 - `server.py` – web server, import, sign-up and sign-in, spar rooms and coins
 - `api/index.py`, `vercel.json`, `requirements.txt` – run `server.py` on Vercel
 - `schema.sql` – the 7 tables of the ERD with their rules, plus `Admin` and `Session`
-- `test_server.py` – tests, run on a temporary database
+- `test_server.py` – tests, run on a temporary MySQL server
 - `public/index.html` – page shell
 - `public/css/style.css` – all styles
 - `public/js/app.js` – hash router, pages and interactions
@@ -41,28 +61,14 @@ python3 -m unittest
 
 ## Run it on Vercel
 
-Vercel publishes `public/` and runs `server.py` through `api/index.py` for every `/api/` request. It cannot keep a database file, so the data is in [Turso](https://turso.tech), which works like SQLite.
+Vercel publishes `public/` and runs `server.py` through `api/index.py` for every `/api/` request. The database is MySQL on [Railway](https://railway.com).
 
-1. Create an empty database, so no personal data leaves your computer. Turso needs WAL mode:
+1. In Railway, open the MySQL service, then **Settings → Networking**, and add public access (TCP Proxy, port 3306). Vercel is outside Railway, so `mysql.railway.internal` does not work there. Copy the variable `MYSQL_PUBLIC_URL`.
+2. On your computer, set `DATABASE_URL` to that address as shown above, then run `--create-tables` and `--create-admin`.
+3. In the Vercel project, add `MYSQL_PUBLIC_URL`'s value as the environment variable `DATABASE_URL`, then deploy again.
+4. Set `regions` in `vercel.json` to the place nearest the database, because every page makes several queries. For Railway's regions: Singapore `sin1`, California `sfo1`, Virginia `iad1`, Amsterdam `fra1`.
 
-   ```bash
-   sqlite3 debatiom-online.db < schema.sql
-   ```
-
-   ```bash
-   sqlite3 debatiom-online.db "PRAGMA journal_mode = WAL"
-   ```
-
-2. Add an admin account to it:
-
-   ```bash
-   python3 -c "import server; server.DB = server.ROOT / 'debatiom-online.db'; server.main()" --create-admin
-   ```
-
-3. Import `debatiom-online.db` into a Turso database in Tokyo. `vercel.json` runs the server in Tokyo (`hnd1`) too, because every page makes several queries. If the database is elsewhere, change `regions` to match.
-4. In the Vercel project, set the environment variables `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`, then deploy again.
-
-The online database and `debatiom.db` are separate: changes in one do not reach the other. Times are always Vietnam time. Sign-ins last 7 days.
+Times are always Vietnam time. Sign-ins last 7 days.
 
 ## How it works
 
@@ -74,9 +80,9 @@ Spar rooms follow the product description (tab 26/12). Anyone signed in as a deb
 
 Debaters top up in packs of 50, 100, 200 or 500 coins, at 1 coin = 1,000 VND. **The payment is simulated**: no money moves, and these rows have a `Payment_Reference` starting with `DEMO`. Before going online, replace `top_up` in `server.py` with real PayOS orders.
 
-An empty `Spar_Status` means the spar is open. Databases made before spar rooms are updated the first time `python3 server.py` runs; the old version is kept as `debatiom.db.backup`.
+An empty `Spar_Status` means the spar is open.
 
-The database is the local file `debatiom.db`. It holds names, emails and password hashes, so git ignores it: do not commit it. New sign-ups are saved there, not in the Google Sheet. To import again, move or delete that file first, which also removes the new sign-ups and admins.
+The database holds names, emails and password hashes, and so does an old `debatiom.db` file, which git ignores: do not commit it. New sign-ups are saved in the database, not in the Google Sheet. The import only fills a database without users.
 
 Not included: Google sign-in, emails and other notifications, real payments, booking judge slots and visit tracking. On your computer, the server only accepts connections from that computer.
 
