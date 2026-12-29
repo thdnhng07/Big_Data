@@ -39,7 +39,7 @@ BEGIN SELECT RAISE(ABORT, 'User_Type cannot change'); END;
 
 CREATE TABLE Spar_Details (
   Spar_ID       TEXT PRIMARY KEY,
-  Spar_Status   TEXT NOT NULL,
+  Spar_Status   TEXT CHECK (Spar_Status IN ('Confirmed', 'Cancelled')), -- empty while the spar is open
   Fee_Mode      TEXT NOT NULL,
   Start_Time    TEXT NOT NULL,
   End_Time      TEXT NOT NULL,
@@ -70,6 +70,9 @@ CREATE TABLE Spar_Booking (
 CREATE UNIQUE INDEX one_seat_each ON Spar_Booking (Spar_ID, Team_Side, Speaker_Position) WHERE Booking_Status = 'Accepted';
 -- At most one host. "At least one" cannot be a constraint, so the import checks it.
 CREATE UNIQUE INDEX one_host ON Spar_Booking (Spar_ID) WHERE Is_Host = 1;
+-- For finding a person's bookings. server.py adds these two to older databases.
+CREATE INDEX bookings_by_debater ON Spar_Booking (Debater_ID);
+CREATE INDEX bookings_by_judge ON Spar_Booking (Judge_ID);
 
 CREATE TABLE "Transaction" (
   Transaction_ID    TEXT PRIMARY KEY,

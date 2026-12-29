@@ -14,7 +14,9 @@ let lang = store.get('debatiom_lang') === 'en' ? 'en' : 'vi';
 let t = COPY[lang];
 let cleanups = [];
 let previousPath = null;
-let me = null; // the signed-in account: { id, name, role }
+let me = null; // the signed-in account: { id, name, role } and, for debaters, balance
+let returnTo = ''; // where to go after signing in
+const invites = new Set(); // spars opened from an invite link
 const db = () => DB_COPY[lang];
 const val = v => VALUES[v]?.[lang === 'vi' ? 0 : 1] ?? v;
 /* Calls server.py. Throws an Error whose message is a key of DB_COPY.errors. */
@@ -47,7 +49,6 @@ const PATHS = {
   external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>', menu: '<path d="M4 5h16M4 12h16M4 19h16"/>',
   share: '<circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="m8.700 10.700 6.600-3.400M8.700 13.300l6.600 3.400"/>',
   language: '<path d="M4 5h7M9 3v2c0 4.400-2.200 8-5 8M5 9c0 2.100 3 4 6.700 4M12 20l4-9 4 9M19.100 18h-6.200"/>', ruler: '<path d="M17 3l4 4L7 21l-4-4zM16 7l-1.500-1.500M13 10l-1.500-1.500M10 13l-1.500-1.500M7 16l-1.500-1.500"/>',
-  gavel: '<path d="m13 10 7.400 7.400a2 2 0 0 1-3 3L10 13M6 9l4 4M13 10 9 6M3 21h7M6.800 15.700l-2.500-2.400a1 1 0 0 1 0-1.500L10.800 5.300a1 1 0 0 1 1.500 0l2.400 2.400a1 1 0 0 1 0 1.500l-6.500 6.500a1 1 0 0 1-1.400 0"/>',
   alert: '<path d="M12 9v4M12 16v.01M10.400 3.600 2.300 17.100A1.900 1.900 0 0 0 3.900 20h16.200a1.900 1.900 0 0 0 1.600-2.900L13.600 3.600a1.900 1.900 0 0 0-3.200 0"/>', info: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16v.01"/>',
 };
 const icon = (name, size = 16, width = 2) => `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name]}</svg>`;
@@ -58,7 +59,9 @@ const flag = (cls = '') => {
   const label = lang === 'vi' ? 'Switch to English' : 'Chuyển sang tiếng Việt';
   return `<button class="flag ${cls}" data-act="lang" aria-label="${label}" title="${label}"><img src="assets/flag-${lang}.svg" alt=""></button>`;
 };
-const account = () => `${me.role === 'Admin' ? `<a class="nav-link" href="#/admin">${db().admin.nav}</a>` : ''}<span class="me"><b>${esc(me.name)}</b><small>${db().roles[me.role]}</small></span><button class="btn-plain" data-act="logout">${db().logout}</button>`;
+const coinIcon = '<img src="assets/coin.svg" alt="" width="18" height="18">';
+const walletLink = () => (me.role === 'Debater' ? `<a class="wallet-link" href="#/top-up" title="${db().wallet.title}" aria-label="${db().wallet.title}">${coinIcon}<b class="coins-now">${me.balance}</b>${icon('plus', 14, 3)}</a>` : '');
+const account = () => `${walletLink()}${me.role === 'Admin' ? `<a class="nav-link" href="#/admin">${db().admin.nav}</a>` : ''}<span class="me"><b>${esc(me.name)}</b><small>${db().roles[me.role]}</small></span><button class="btn-plain" data-act="logout">${db().logout}</button>`;
 const header = (cls = '') => `<header class="topbar ${cls}"><div class="topbar-in">${brand()}<div class="row gap-12"><a class="nav-link" href="#/data">${db().data.nav}</a>${flag()}${me ? account() : `<a class="btn-login" href="#/login">${t.nav.login}</a>`}</div></div></header>`;
 const footer = () => {
   const c = t.footer.contact;
@@ -96,90 +99,110 @@ function closeModal() {
 const closeButton = label => `<button class="icon-btn modal-close" data-act="close-modal" aria-label="${label}">${icon('x', 18)}</button>`;
 
 /* ---------- spar cards ---------- */
+const MAX_DEBATERS = 6, FEE = 59; // must match server.py
+const spars = { all: null, whole: false, error: null, request: 0 }; // whole: past spars are loaded too
+const startOf = s => new Date(`${s.date}T${s.start}`);
+const isAhead = s => s.status !== 'Cancelled' && startOf(s) > new Date();
+/* Loads the upcoming spars and your own. The history tab, and a room that is neither, need every spar. */
+async function loadSpars(whole = home.tab === 'history' && !!$('#home-search')) {
+  const request = ++spars.request;
+  try {
+    const [list, user] = await Promise.all([api(whole ? 'spars?all=1' : 'spars'), api('me')]);
+    if (request !== spars.request) return; // a newer load is on its way
+    spars.all = list.map(x => ({ id: x.Spar_ID, topic: x.Motion_Topic, type: x.Motion_Type, status: x.Spar_Status, cancel: x.Cancel_Reason, fee: x.Fee_Coins, free: x.Fee_Mode === 'Free',
+      language: x.Language === 'Vietnamese' ? 'vie' : 'eng', date: x.Start_Time.slice(0, 10), start: x.Start_Time.slice(11, 16), end: x.End_Time.slice(11, 16), mine: x.mine, blocker: x.blocker,
+      judge: x.people.find(p => p.type === 'Judge'), debaters: x.people.filter(p => p.type === 'Debater') }));
+    spars.whole = whole;
+    spars.error = null;
+    updateMe(user);
+    if (request !== spars.request) return; // updateMe drew the page again
+    if (!whole && $('#room') && !spars.all.some(x => x.id === roomId)) { await loadSpars(true); return; }
+  } catch (e) {
+    if (request !== spars.request) return;
+    spars.error = e;
+  }
+  redrawSpars();
+}
+/* The server forgets sign-ins when it restarts, and coins change when a spar is confirmed. */
+function updateMe(user) {
+  const changed = me?.id !== user?.id || me?.role !== user?.role;
+  me = user;
+  if (changed) render(); else $$('.coins-now').forEach(x => { x.textContent = me.balance; });
+}
+function redrawSpars() {
+  if ($('#home-search')) refreshHome();
+  if ($('#spars-search')) refreshSpars();
+  if ($('#room')) refreshRoom();
+}
+const waiting = () => `<div class="empty"><p>${spars.error ? errorText(spars.error) : db().loading}</p></div>`;
 function timeLabel(s) {
   const time = `${s.start} - ${s.end}`;
-  return s.date === isoDay(new Date()) ? `Today - ${time}` : `${s.date} - ${time}`;
+  return s.date === isoDay(new Date()) ? `${db().rooms.today} - ${time}` : `${s.date} - ${time}`;
 }
-const personTip = (p, role) => `<span class="tip"><b>${esc(p.name)}</b><small>${t.spar.common.independent}</small><em>${esc(p.level)} ${role}</em></span>`;
+const personTip = (p, role) => `<span class="tip"><b>${esc(p.name)}</b><small>${t.spar.common.independent}</small><em>${esc(val(p.level))} ${role}</em></span>`;
+const feeText = s => (s.free ? val('Free') : fill(db().coins, { n: s.fee }));
+const statusTag = s => `<span class="tag ${s.status ? s.status.toLowerCase() : 'open'}">${s.status ? val(s.status) : db().rooms.open}</span>`;
+const mineTag = s => (s.mine ? `<span class="tag sample">${s.mine.host ? db().rooms.youHost : s.mine.status === 'Accepted' ? db().rooms.youIn : val(s.mine.status)}</span>` : '');
+/* The one thing this person can do in this spar, or why they cannot. */
+function roomAction(s) {
+  const r = db().rooms, note = text => `<p class="room-note">${text}</p>`;
+  const button = (kind, cls) => `<button class="${cls}" data-act="ask-room" data-kind="${kind}" data-id="${s.id}">${r.actions[kind]}</button>`;
+  if (!isAhead(s) || me?.role === 'Admin') return '';
+  if (!me) return `<button class="btn-join" data-act="need-login">${r.actions.join}</button>`;
+  if (s.mine) {
+    if (s.mine.status !== 'Accepted') return note(s.mine.status === 'Exited' ? r.leftNote : r.rejectedNote);
+    return s.status ? note(r.confirmedNote) : s.mine.host ? button('cancel', 'btn-plain') : button('leave', 'btn-plain');
+  }
+  if (s.blocker) return note(`${db().errors[s.blocker]}${s.blocker === 'coins' ? ` <a href="#/top-up">${db().wallet.title}</a>` : ''}`);
+  return button('join', 'btn-join');
+}
 function sparCard(s) {
-  const c = t.spar.card, max = seats(s), full = s.debaters.length >= max;
-  const shown = s.debaters.length > 5 ? s.debaters.slice(0, 4) : s.debaters;
-  const extra = s.debaters.length - shown.length;
-  return `<article class="spar" data-act="open-spar" data-id="${s.id}">
-    <div class="spar-top"><div class="row gap-8"><span class="tag">${s.format}</span><span class="tag sample">${db().sample}</span></div><span class="spar-time">${timeLabel(s)}</span></div>
-    <h3><a href="#/spar/${s.id}">${esc(s.name)}</a></h3>
-    <p class="${s.motion ? 'motion' : 'motion tba'}">${esc(s.motion || c.motionTBA)}</p>
+  const d = db(), c = t.spar.card, face = (p, role) => `<span class="has-tip">${avatar(p.host ? 'host' : '')}${personTip(p, role)}</span>`;
+  const facts = [val(s.type), t.home.filters.languageLabels[s.language], feeText(s)], action = roomAction(s);
+  return `<article class="spar" data-act="open-spar" data-id="${s.id}"><div class="spar-top"><div class="row gap-8">${statusTag(s)}${mineTag(s)}</div><span class="spar-time">${timeLabel(s)}</span></div>
+    <h3><a href="#/spar/${s.id}">${esc(val(s.topic))}</a></h3><p class="motion">${esc(facts.join(' · '))}${s.cancel ? `<br>${esc(val(s.cancel))}` : ''}</p>
     <div class="spar-bottom"><div>
-      <div class="row gap-12"><div class="stack">${shown.map((p, i) => `<span class="has-tip">${avatar(i === 0 ? 'host' : '')}${personTip(p, c.hoverDebater)}</span>`).join('')}${extra > 0 ? `<span class="more">+${extra}</span>` : ''}</div>
-        <span class="meta">${icon('users', 12)} ${fill(c.debatersCount, { n: s.debaters.length, m: max })}</span></div>
-      <div class="row gap-8 judge-row">${s.judge
-    ? `<span class="has-tip">${avatar()}${personTip(s.judge, c.hoverJudge)}</span><span class="meta">${esc(fill(c.judgeInfo, { name: s.judge.name, level: s.judge.level }))}</span>`
-    : `<span class="unknown">?</span><span class="meta">${c.judgeSlot}</span>`}</div>
-    </div>
-    <div class="join"><button class="btn-join" data-act="join-menu" aria-expanded="false">${c.requestToJoin}</button>
-      <div class="menu" hidden>
-        <button data-act="need-login" ${full ? 'disabled' : ''}>${t.spar.common.debater}</button>
-        <button data-act="need-login" ${s.judge ? 'disabled' : ''}>${t.spar.common.judge}</button>
-        ${s.spectators ? `<button data-act="need-login">${t.spar.common.observer}</button>` : ''}
-      </div></div></div>
-  </article>`;
-}
-/* A finished spar from the database. */
-function pastCard(s) {
-  const d = db(), c = t.spar.card, face = (p, role) => `<span class="has-tip">${avatar(p.host ? 'host' : '')}${personTip({ ...p, level: val(p.level) }, role)}</span>`;
-  const facts = [val(s.type), t.home.filters.languageLabels[s.language], s.free ? val('Free') : fill(d.coins, { n: s.fee })];
-  return `<article class="spar past"><div class="spar-top"><span class="tag ${s.status.toLowerCase()}">${val(s.status)}</span><span class="spar-time">${timeLabel(s)}</span></div>
-    <h3>${esc(val(s.topic))}</h3><p class="motion">${esc(facts.join(' · '))}${s.cancel ? `<br>${esc(val(s.cancel))}` : ''}</p>
-    <div class="spar-bottom"><div class="row gap-12"><div class="stack">${s.debaters.map(p => face(p, c.hoverDebater)).join('')}</div><span class="meta">${icon('users', 12)} ${fill(d.debaters, { n: s.debaters.length })}</span></div>
-      <div class="row gap-8">${s.judge ? `${face(s.judge, c.hoverJudge)}<span class="meta">${esc(fill(c.judgeInfo, { name: s.judge.name, level: val(s.judge.level) }))}</span>` : `<span class="meta">${d.noJudge}</span>`}</div></div></article>`;
+      <div class="row gap-12"><div class="stack">${s.debaters.map(p => face(p, c.hoverDebater)).join('')}</div><span class="meta">${icon('users', 12)} ${fill(c.debatersCount, { n: s.debaters.length, m: MAX_DEBATERS })}</span></div>
+      <div class="row gap-8 judge-row">${s.judge ? `${face(s.judge, c.hoverJudge)}<span class="meta">${esc(fill(c.judgeInfo, { name: s.judge.name, level: val(s.judge.level) }))}</span>` : `<span class="unknown">?</span><span class="meta">${isAhead(s) ? c.judgeSlot : d.noJudge}</span>`}</div></div>
+      ${action ? `<div class="join">${action}</div>` : ''}</div></article>`;
 }
 const pager = (act, page, pages) => (pages > 1 ? `<div class="pager"><button data-act="${act}" data-value="-1" ${page === 1 ? 'disabled' : ''} aria-label="${db().previous}">${icon('left', 18)}</button>${page} / ${pages}<button data-act="${act}" data-value="1" ${page === pages ? 'disabled' : ''} aria-label="${db().next}">${icon('right', 18)}</button></div>` : '');
 const byTime = (a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`);
 
 /* ---------- home ---------- */
-const home = { tab: 'find', page: 1, past: null, pastError: '', query: '', open: false, collapsed: new Set(), filters: { language: [], format: [], judgeType: [], status: [] },
-  quick: { role: 'Debater', format: 'WSDC', time: 'weekend', date: '', judgeType: 'paid' } };
+const isMember = () => !!me && me.role !== 'Admin';
+const home = { tab: 'find', page: 1, query: '', open: false, collapsed: new Set(), filters: { language: [], judgeType: [], status: [] },
+  quick: { time: 'weekend', date: '', fee: 'Free' } };
 const filterCount = () => Object.values(home.filters).flat().length;
-async function loadPast() {
-  try {
-    home.past = (await api('spars')).map(x => ({ past: true, topic: x.Motion_Topic, type: x.Motion_Type, status: x.Spar_Status, cancel: x.Cancel_Reason, fee: x.Fee_Coins, free: x.Fee_Mode === 'Free',
-      language: x.Language === 'Vietnamese' ? 'vie' : 'eng', date: x.Start_Time.slice(0, 10), start: x.Start_Time.slice(11, 16), end: x.End_Time.slice(11, 16),
-      judge: x.people.find(p => p.type === 'Judge'), debaters: x.people.filter(p => p.type === 'Debater') }));
-    home.pastError = '';
-  } catch (e) { home.pastError = e; }
-  if ($('#home-search')) refreshHome();
-}
 function filterGroups() {
   const f = t.home.filters;
-  /* The database has no format, and a finished spar is not looking for anyone. */
+  /* Only upcoming spars are looking for people. */
   return [
     ['language', f.language, { eng: f.languageLabels.eng, vie: f.languageLabels.vie }],
-    ['format', f.format, { WSDC: 'WSDC', BP: 'BP', Others: f.otherFormats }],
     ['judgeType', f.judgeType, f.judgeTypeLabels],
     ['status', f.status, Object.fromEntries(['Seeking Debaters', 'Seeking Judges', 'Full Participants'].map(k => [k, f.statusLabels[k]]))],
-  ].filter(([key]) => home.tab !== 'history' || key === 'language' || key === 'judgeType');
+  ].filter(([key]) => home.tab === 'find' || key !== 'status');
 }
 function matchesHome(s) {
-  const f = home.filters, open = s.debaters.length < seats(s);
-  if (f.format.length && !f.format.includes(s.format)) return false;
+  const f = home.filters, open = s.debaters.length < MAX_DEBATERS;
   if (f.language.length && !f.language.includes(s.language)) return false;
   if (f.judgeType.length && !f.judgeType.includes(s.free ? 'free' : 'paid')) return false;
   if (f.status.length && !f.status.some(x => (x === 'Full Participants' ? !open : x === 'Seeking Debaters' ? open : !s.judge))) return false;
   const q = home.query.trim().toLowerCase();
-  const words = s.past ? [s.topic, val(s.topic), ...s.debaters.map(p => p.name), s.judge?.name] : [s.name, s.motion];
+  const words = [s.topic, val(s.topic), ...s.debaters.map(p => p.name), s.judge?.name];
   return !q || words.join(' ').toLowerCase().includes(q);
 }
 function homeList() {
-  const history = home.tab === 'history', per = 10;
-  if (history && !home.past) return `<div class="empty"><p>${home.pastError ? errorText(home.pastError) : db().loading}</p></div>`;
-  const items = history ? home.past.filter(matchesHome) : SPARS.filter(matchesHome).sort(byTime);
-  if (history && items.length) {
+  if (!spars.all || (home.tab === 'history' && !spars.whole)) return waiting();
+  const per = 10, inTab = { find: isAhead, mine: s => s.mine, history: s => !isAhead(s) }[home.tab];
+  const items = spars.all.filter(s => inTab(s) && matchesHome(s)); // newest first
+  if (home.tab === 'find') items.sort(byTime);
+  if (items.length) {
     const pages = Math.ceil(items.length / per);
     home.page = Math.min(Math.max(1, home.page), pages);
-    return items.slice((home.page - 1) * per, home.page * per).map(pastCard).join('') + pager('home-page', home.page, pages);
+    return items.slice((home.page - 1) * per, home.page * per).map(sparCard).join('') + pager('home-page', home.page, pages);
   }
-  if (items.length) return items.map(sparCard).join('');
-  return `<div class="empty"><p>${t.home.empty.noMatches}</p>${filterCount() ? `<button class="btn-dark" data-act="clear-filters">${t.home.empty.clearFilters}</button>` : ''}</div>`;
+  return `<div class="empty"><p>${home.query || filterCount() ? t.home.empty.noMatches : home.tab === 'mine' ? db().rooms.noneMine : db().rooms.noneOpen}</p>${filterCount() ? `<button class="btn-dark" data-act="clear-filters">${t.home.empty.clearFilters}</button>` : ''}</div>`;
 }
 function filtersHtml() {
   const f = t.home.filters, n = filterCount(), groups = filterGroups();
@@ -195,13 +218,11 @@ function filtersHtml() {
     <div class="sheet-foot"><button data-act="clear-filters" ${off}>${f.clearAll}</button><button class="primary" data-act="toggle-filters">${f.showResults}</button></div></div></div>`;
 }
 function quickHtml() {
-  const q = t.home.quickSpar, f = t.home.filters;
+  const q = t.home.quickSpar;
   const seg = (key, label, opts) => `<div class="seg" role="group" aria-label="${label}">${opts.map(([v, l]) => `<button type="button" data-act="quick" data-key="${key}" data-value="${v}" aria-pressed="${home.quick[key] === v}">${v === 'tonight' ? icon('bolt', 13) : ''}${l}</button>`).join('')}</div>`;
-  return seg('role', q.role, [['Debater', q.debater], ['Judge', q.judge]])
-    + seg('format', f.format, [['BP', 'BP'], ['WSDC', 'WSDC']])
-    + seg('time', q.time, [['tonight', q.tonight], ['weekend', q.weekend], ['custom', q.chooseTime]])
+  return seg('time', q.time, [['tonight', q.tonight], ['weekend', q.weekend], ['custom', q.chooseTime]])
     + (home.quick.time === 'custom' ? `<label class="quick-date">${q.date}<input type="date" name="date" required min="${isoDay(new Date())}" value="${home.quick.date}"></label>` : '')
-    + seg('judgeType', f.judgeType, [['free', q.communityJudge], ['paid', q.debatiumJudge]])
+    + seg('fee', db().rooms.fee, ['Free', 'Paid'].map(v => [v, val(v)]))
     + `<button class="quick-go" type="submit">${q.title}</button>`;
 }
 function refreshHome() {
@@ -214,77 +235,171 @@ function refreshHome() {
   $$('.tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === home.tab));
 }
 const homePage = {
-  html: () => `${header()}<main class="home"><div class="wrap"><div class="toolbar">
-      <div class="tabs" role="group"><button data-act="tab" data-value="find">${t.home.tabs.findSpars}</button><button data-act="tab" data-value="history">${t.home.tabs.history}</button></div>
+  html: () => { if (home.tab === 'mine' && !isMember()) home.tab = 'find'; return `${header()}<main class="home"><div class="wrap"><div class="toolbar">
+      <div class="tabs" role="group"><button data-act="tab" data-value="find">${t.home.tabs.findSpars}</button>${isMember() ? `<button data-act="tab" data-value="mine">${db().rooms.mine}</button>` : ''}<button data-act="tab" data-value="history">${t.home.tabs.history}</button></div>
       <div class="searchbox">${icon('search', 16)}<input type="search" id="home-search" aria-label="${t.home.toolbar.searchPlaceholder}" placeholder="${t.home.toolbar.searchPlaceholder}" value="${esc(home.query)}"><button class="filter-btn" data-act="toggle-filters" aria-label="${t.home.filters.title}" title="${t.home.filters.title}"></button></div>
-      <button class="host-cta" data-act="need-login">${icon('plus', 18, 2.75)}${t.home.toolbar.hostSpar}</button></div><div id="filters"></div></div>
+      <button class="host-cta" data-act="create-room">${icon('plus', 18, 2.75)}${t.home.toolbar.hostSpar}</button></div><div id="filters"></div></div>
     <div class="wrap home-grid"><aside aria-label="${t.home.quickSpar.title}"><form class="quick" id="quick-form">${quickHtml()}</form>
       <section class="promo"><div><img src="assets/mascot.svg" alt="" width="192" height="190"><div class="promo-text"><h2>${t.home.promos.teamAssembled}</h2><p>${t.home.promos.teamDescription}</p></div></div><a href="#/spar-booking">${t.home.promos.calendar}</a></section></aside>
-      <div id="list" class="list"></div></div></main>${footer()}`,
-  init: refreshHome,
+      <div id="list" class="list"></div></div></main>${footer()}`; },
+  init() { refreshHome(); loadSpars(); },
 };
 
 /* ---------- /spars ---------- */
-const sparsView = { query: '', format: 'all', page: 1 };
+const sparsView = { query: '', page: 1 };
 function refreshSpars() {
   const per = 5, q = sparsView.query.trim().toLowerCase(), s = t.spars;
-  const all = SPARS.filter(x => (!q || x.name.toLowerCase().includes(q)) && (sparsView.format === 'all' || x.format === sparsView.format)).sort(byTime);
+  if (!spars.all) { $('#list').innerHTML = waiting(); return; }
+  const all = spars.all.filter(x => isAhead(x) && (!q || `${x.topic} ${val(x.topic)}`.toLowerCase().includes(q))).sort(byTime);
   const pages = Math.max(1, Math.ceil(all.length / per));
   sparsView.page = Math.min(Math.max(1, sparsView.page), pages);
   const page = sparsView.page;
   $('#list').innerHTML = (all.length ? all.slice((page - 1) * per, page * per).map(sparCard).join('') : `<div class="empty"><p>${s.states.empty}</p></div>`)
     + pager('page', page, pages);
-  $$('.format-switch button').forEach(b => b.setAttribute('aria-pressed', b.dataset.value === sparsView.format));
 }
 const sparsPage = {
   html: () => { const s = t.spars; return `<div class="spars-page"><header class="spars-head">${brand('big')}<div class="row gap-12">${me ? account() : `<a class="btn-line" href="#/login">${s.nav.signIn}</a><a class="btn-mid" href="#/register">${s.nav.signUp}</a>`}</div></header>
-    <div class="spars-bar"><strong>${s.tabs.upcoming}</strong><div class="row gap-12 wrap-row"><button class="btn-mid" data-act="need-login">${s.actions.hostSpar}</button>
-      <div class="searchbox small">${icon('search', 16)}<input id="spars-search" type="text" aria-label="${s.actions.searchPlaceholder}" placeholder="${s.actions.searchPlaceholder}" value="${esc(sparsView.query)}"></div>
-      <div class="format-switch" role="group" aria-label="${s.actions.filter}">${['all', 'BP', 'WSDC'].map(f => `<button data-act="spars-format" data-value="${f}">${f === 'all' ? s.actions.allFormats : f}</button>`).join('')}</div></div></div>
+    <div class="spars-bar"><strong>${s.tabs.upcoming}</strong><div class="row gap-12 wrap-row"><button class="btn-mid" data-act="create-room">${s.actions.hostSpar}</button>
+      <div class="searchbox small">${icon('search', 16)}<input id="spars-search" type="text" aria-label="${s.actions.searchPlaceholder}" placeholder="${s.actions.searchPlaceholder}" value="${esc(sparsView.query)}"></div></div></div>
     <main id="list" class="list spars-list"></main></div>`; },
-  init: refreshSpars,
+  init() { refreshSpars(); loadSpars(); },
 };
 
 /* ---------- /spar/:id ---------- */
+let roomId = '';
+function refreshRoom() {
+  const s = spars.all?.find(x => x.id === roomId);
+  if (!s && !spars.whole) { $('#room').innerHTML = waiting(); return; }
+  if (!s) { $('#room').innerHTML = `<div class="empty"><p>${db().rooms.notFound}</p></div>`; return; }
+  const d = t.detail, c = t.spar, r = db().rooms, ahead = isAhead(s), hosting = s.mine?.host && !s.status && ahead;
+  const when = `${new Intl.DateTimeFormat(locale(), { day: 'numeric', month: 'short', year: 'numeric' }).format(startOf(s))} · ${s.start} - ${s.end}`;
+  const fact = (i, label, value) => `<div class="fact"><span>${icon(i, 18)}</span><div><small>${label}</small><b>${value}</b></div></div>`;
+  const who = p => `<li>${avatar()}<b>${esc(p.name)}</b>${p.host ? `<em>${c.card.roleHost}</em>` : ''}${p.side ? `<span class="tag">${val(p.side)} ${p.position}</span>` : ''}<small>@${esc(p.username)}</small>${hosting && !p.host ? `<button class="btn-plain" data-act="ask-room" data-kind="remove" data-id="${s.id}" data-booking="${p.booking}" data-name="${esc(p.name)}">${r.actions.remove}</button>` : ''}</li>`;
+  const head = text => `<h2 class="rule">${text}</h2>`;
+  const seek = text => `<div class="seek small">${text}</div>`;
+  $('#room').innerHTML = `<a class="back" href="#/">${icon('arrowLeft', 16)} ${d.back}</a>
+    <h1>${esc(val(s.topic))}${ahead ? ` ${d.sparLaunchingIn}...` : ''}</h1><div class="room-tags">${statusTag(s)}${mineTag(s)}</div>
+    ${ahead ? '<section class="countdown"><img src="assets/mascot.svg" alt=""><div id="clock"></div></section>' : ''}
+    <div class="facts">${fact('calendar', d.dateFieldLabel, when)}${fact('language', d.language, t.home.filters.languageLabels[s.language])}${fact('ruler', d.format, 'WSDC')}${fact('book', d.motion, `${val(s.topic)} · ${val(s.type)}`)}${fact('users', r.fee, feeText(s))}<div class="room-action">${roomAction(s)}</div></div>
+    <p class="room-status">${s.cancel ? val(s.cancel) : s.status ? r.confirmedHint : r.openHint}</p>
+    <div class="detail-grid"><div>${head(`${c.common.judge} (${s.judge ? 1 : 0}/1)`)}${s.judge ? `<ul class="people">${who(s.judge)}</ul>` : seek(ahead ? r.seekJudge : db().noJudge)}
+      ${ahead ? `<button class="share" data-act="share">${icon('share', 16)} ${r.invite}</button>` : ''}</div>
+      <div>${head(`${c.common.debater} (${s.debaters.length}/${MAX_DEBATERS})`)}${s.debaters.length ? `<ul class="people">${s.debaters.map(who).join('')}</ul>` : seek(r.seekDebaters)}</div></div>`;
+  if (ahead) tickClock(s);
+}
+function tickClock(s) {
+  const d = t.detail, min = Math.floor((startOf(s) - Date.now()) / 60000);
+  if (min < 0) { loadSpars(); return; }
+  const days = Math.floor(min / 1440), hours = Math.floor(min / 60) % 24;
+  const parts = days ? [[days, d.dayLabel], [hours, d.hourLabel]] : [[hours, d.hourLabel], [min % 60, d.minLabel]];
+  $('#clock').innerHTML = parts.map(([n, l]) => `<div class="unit"><div>${[...pad(n)].map(x => `<b>${x}</b>`).join('')}</div><small>${l}</small></div>`).join('<span class="colon"><i></i><i></i></span>');
+}
 const detailPage = {
-  html(id) {
-    const s = SPARS.find(x => x.id === id);
-    if (!s) return notFoundPage.html();
-    const d = t.detail, c = t.spar, today = (new Date().getDay() + 6) % 7;
-    const date = new Date(`${s.date}T${s.start}`);
-    const when = `${new Intl.DateTimeFormat(lang, { day: 'numeric', month: 'short' }).format(date)} · ${s.start} - ${s.end}`;
-    const fact = (i, label, value) => `<div class="fact"><span>${icon(i, 18)}</span><div><small>${label}</small><b>${value}</b></div></div>`;
-    const who = (p, host) => `<li>${avatar()}<b>${esc(p.name)}</b>${host ? `<em>${c.card.roleHost}</em>` : ''}<small>@${esc(p.username)}</small></li>`;
-    const head = text => `<h2 class="rule">${text}</h2>`;
-    return `${header('large')}<main class="detail"><a class="back" href="#/">${icon('arrowLeft', 16)} ${d.back}</a>
-      <h1>${esc(s.name)} ${d.sparLaunchingIn}...</h1><span class="tag sample">${db().sample}</span>
-      <section class="countdown"><img src="assets/mascot.svg" alt=""><div id="clock"></div></section>
-      <div class="facts">${fact('calendar', d.dateFieldLabel, when)}${fact('language', d.language, t.home.filters.languageLabels[s.language])}${fact('ruler', d.format, s.format)}<button class="btn-join" data-act="need-login">${d.requestToJoin}</button></div>
-      <div class="hooks"><section><div class="bars">${d.dayAbbreviations.map((x, i) => `<span class="${i === today ? 'on' : ''}"><i></i>${x}</span>`).join('')}</div><p>${d.hookBusyDayCaption}</p></section>
-        <section class="stat"><strong>${d.hookLevelStatValue}</strong><p>${d.hookLevelStatCaption}</p></section>
-        <section><img src="assets/mascot.svg" alt=""><p>${d.hookMascotCaption}</p></section></div>
-      <div class="detail-grid"><div>${head(`${c.common.judge} (${s.judge ? 1 : 0}/1)`)}${s.judge ? `<ul class="people">${who(s.judge)}</ul>` : `<div class="seek"><span>${icon('gavel', 20)}</span>${lang === 'vi' ? 'Đang tìm giám khảo...' : 'Looking for a judge...'}</div>`}
-        ${head(`${c.common.debater} (${s.debaters.length}/${seats(s)})`)}<ul class="people">${s.debaters.map((p, i) => who(p, i === 0)).join('')}</ul>
-        ${s.spectators ? `${head(`${c.common.observer} (0)`)}<div class="seek small">${lang === 'vi' ? 'Chưa có quan sát viên.' : 'No observers yet.'}</div>` : ''}
-        <button class="share" data-act="share">${icon('share', 16)} ${d.shareSpar}</button></div>
-        <div>${head(d.motion)}<p class="motion-full">${esc(s.motion || d.motionUndeclared)}</p></div></div></main>${footer()}`;
-  },
+  html: () => `${header('large')}<main class="detail" id="room"></main>${footer()}`,
   init(id) {
-    const s = SPARS.find(x => x.id === id);
-    if (!s) return;
-    const d = t.detail, start = new Date(`${s.date}T${s.start}`);
-    const tick = () => {
-      const min = Math.floor((start - Date.now()) / 60000);
-      if (min < 0) { $('.detail h1').textContent = `${s.name} · ${d.inProgress}`; $('#clock').innerHTML = ''; return; }
-      const days = Math.floor(min / 1440), hours = Math.floor(min / 60) % 24;
-      const parts = days ? [[days, d.dayLabel], [hours, d.hourLabel]] : [[hours, d.hourLabel], [min % 60, d.minLabel]];
-      $('#clock').innerHTML = parts.map(([n, l]) => `<div class="unit"><div>${[...pad(n)].map(x => `<b>${x}</b>`).join('')}</div><small>${l}</small></div>`).join('<span class="colon"><i></i><i></i></span>');
-    };
-    tick();
-    const timer = setInterval(tick, 15000);
+    roomId = id;
+    refreshRoom();
+    loadSpars();
+    const timer = setInterval(() => { const s = spars.all?.find(x => x.id === id); if (s && $('#clock')) tickClock(s); }, 15000);
     cleanups.push(() => clearInterval(timer));
   },
 };
+function askRoom({ kind, id, booking = '', name = '' }) {
+  const r = db().rooms, s = spars.all.find(x => x.id === id), pays = kind === 'join' && me.role === 'Debater' && !s.free;
+  const body = [fill(r.ask[kind], { name }), pays ? fill(s.status ? r.payNow : r.payLater, { n: s.fee }) : ''].filter(Boolean).map(x => `<p class="sub">${esc(x)}</p>`).join('');
+  openModal(`<h2 id="modal-title">${r.actions[kind]}</h2><p class="sub"><b>${esc(val(s.topic))} · ${timeLabel(s)}</b></p>${body}
+    <div class="modal-foot"><button class="btn-plain" data-act="close-modal">${r.back}</button><button class="${kind === 'join' ? 'btn-dark' : 'btn-danger'}" data-act="do-room" data-kind="${kind}" data-id="${id}" data-booking="${booking}">${r.actions[kind]}</button></div>`, 'confirm');
+}
+/* Sends a change. Returns the answer, or null after showing what went wrong. */
+async function change(path, body, show = toast) {
+  try {
+    const answer = await api(path, body);
+    updateMe(answer.me);
+    return answer;
+  } catch (e) {
+    if (e.message === 'signin') { me = null; returnTo = location.hash; location.hash = '#/login'; toast(errorText(e)); } else show(errorText(e));
+    return null;
+  }
+}
+
+/* ---------- create a spar ---------- */
+const clockText = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+/* The next half hour that is at least 2 hours away, with a few minutes to fill in the form. */
+function earliestStart() {
+  const d = new Date(Date.now() + 125 * 60000);
+  d.setMinutes(Math.ceil(d.getMinutes() / 30) * 30, 0, 0);
+  return d;
+}
+const plusTwoHours = time => { const [h, m] = time.split(':').map(Number); return `${pad((h + 2) % 24)}:${pad(m)}`; };
+function openRoomForm({ fee = 'Free', at } = {}) {
+  if (!me) { ACTIONS['need-login'](); return; }
+  if (!isMember()) { toast(db().errors.forbidden); return; }
+  const r = db().rooms, first = earliestStart(), start = at > first ? at : first;
+  const input = (name, type, value, more = '') => `<div class="field"><label for="f-${name}">${r[name]} *</label><div class="input-wrap"><input id="f-${name}" name="${name}" type="${type}" value="${value}" ${more}></div></div>`;
+  openModal(`${closeButton(r.back)}<div class="modal-head"><h2 id="modal-title">${r.createTitle}</h2><p>${r.createHint}</p></div><form id="room-form" class="stack-form" novalidate>
+    <fieldset class="role"><legend>${r.fee} *</legend>${['Free', 'Paid'].map(v => `<label><input type="radio" name="feeMode" value="${v}" ${v === fee ? 'checked' : ''}><span><b>${val(v)}</b><small>${fill(r.feeHints[v], { n: FEE })}</small></span></label>`).join('')}</fieldset>
+    ${input('date', 'date', isoDay(start), `min="${isoDay(first)}"`)}<div class="pair">${input('start', 'time', clockText(start))}${input('end', 'time', plusTwoHours(clockText(start)))}</div><p id="end-hint" class="hint"></p>
+    ${selectField('language')}<div class="pair">${selectField('motionTopic')}${selectField('motionType')}</div><div class="error" role="alert" hidden></div>
+    <div class="modal-foot"><button type="button" class="btn-plain" data-act="close-modal">${r.back}</button><button type="submit" class="btn-dark">${r.createButton}</button></div></form>`);
+  endHint();
+}
+const endsNextDay = v => v.end < v.start;
+function endHint() {
+  const v = Object.fromEntries(new FormData($('#room-form')));
+  $('#end-hint').textContent = v.start && v.end && endsNextDay(v) ? db().rooms.nextDay : '';
+}
+async function submitRoom(form) {
+  const v = Object.fromEntries(new FormData(form)), box = $('.error', form), button = $('[type=submit]', form);
+  const show = message => { box.hidden = !message; box.textContent = message; };
+  show(Object.values(v).every(Boolean) ? '' : db().choiceRequired);
+  if (!box.hidden) return;
+  const lastDay = new Date(`${v.date}T00:00`);
+  if (endsNextDay(v)) lastDay.setDate(lastDay.getDate() + 1);
+  button.disabled = true;
+  const { feeMode, language, motionTopic, motionType } = v;
+  const done = await change('spars', { feeMode, language, motionTopic, motionType, start: `${v.date}T${v.start}`, end: `${isoDay(lastDay)}T${v.end}` }, show);
+  button.disabled = false;
+  if (done) { spars.whole = false; closeModal(); toast(db().rooms.done.create); location.hash = `#/spar/${done.spar}`; }
+}
+
+/* ---------- top-up ---------- */
+const PACKS = [50, 100, 200, 500], COIN_VND = 1000; // must match server.py
+const vnd = n => `${num(n)} VND`;
+let order = null;
+async function refreshWallet() {
+  const w = db().wallet;
+  let html;
+  try {
+    const x = await api('wallet');
+    const card = (name, v, title, sub, checked) => `<label><input type="radio" name="${name}" value="${v}" ${checked ? 'checked' : ''}><span><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}</span></label>`;
+    const detail = r => (r.Amount_VND ? `${vnd(r.Amount_VND)} · ${esc(val(r.Payment_Method))}` : r.Spar_ID ? `<a href="#/spar/${esc(r.Spar_ID)}">${esc(val(r.Motion_Topic))}</a>` : '');
+    html = `<section class="data-card balance"><div>${coinIcon}<strong>${num(x.balance)}</strong> ${w.unit}</div>${x.held ? `<p>${fill(w.held, { n: num(x.held) })}</p>` : ''}</section>
+      <form id="topup-form" class="data-card"><h2>${w.choose}</h2><p>${fill(w.rate, { vnd: vnd(COIN_VND) })}</p>
+        <fieldset class="role packs"><legend>${w.pack}</legend>${PACKS.map(n => card('coins', n, fill(db().coins, { n }), vnd(n * COIN_VND), n === 100)).join('')}</fieldset>
+        <fieldset class="role"><legend>${w.method}</legend>${CHOICES.method.map((v, i) => card('method', v, val(v), '', !i)).join('')}</fieldset>
+        <p>${fill(w.paidHint, { n: FEE })}</p><button class="btn-main" type="submit">${w.next}</button></form>
+      <section class="data-card"><h2>${w.history}</h2>${x.transactions.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="${w.history}"><table><thead><tr>${w.columns.map(c => `<th scope="col">${c}</th>`).join('')}</tr></thead>
+        <tbody>${x.transactions.map(r => `<tr><td>${esc(r.Timestamp.slice(0, 16))}</td><td>${esc(val(r.Transaction_Type))}</td><td class="${r.Transaction_Type === 'Deduct' ? 'minus' : 'plus'}">${r.Transaction_Type === 'Deduct' ? '−' : '+'}${num(r.Amount)}</td><td>${num(r.Current_Balance)}</td><td>${detail(r)}</td></tr>`).join('')}</tbody></table></div>` : `<p>${w.none}</p>`}</section>`;
+  } catch (e) {
+    if (e.message === 'forbidden') { updateMe(await api('me').catch(() => null)); return; }
+    html = `<p class="empty">${errorText(e)}</p>`;
+  }
+  if ($('#wallet')) $('#wallet').innerHTML = html;
+}
+const walletPage = {
+  html() {
+    const w = db().wallet;
+    const body = me?.role === 'Debater' ? `<div id="wallet"><p class="empty">${db().loading}</p></div>` : `<div class="empty"><p>${me ? w.notDebater : w.signIn}</p>${me ? '' : `<button class="btn-dark" data-act="need-login">${t.nav.login}</button>`}</div>`;
+    return `${header()}<main class="data wallet"><h1>${w.title}</h1><p class="data-intro">${w.intro}</p>${body}</main>${footer()}`;
+  },
+  init() { if (me?.role === 'Debater') refreshWallet(); },
+};
+function openPayment(form) {
+  const w = db().wallet, v = Object.fromEntries(new FormData(form));
+  order = { coins: Number(v.coins), method: v.method };
+  openModal(`<h2 id="modal-title">${w.confirm}</h2><dl class="order"><div><dt>${w.pack}</dt><dd>${fill(db().coins, { n: order.coins })}</dd></div><div><dt>${w.method}</dt><dd>${val(order.method)}</dd></div><div><dt>${w.total}</dt><dd><b>${vnd(order.coins * COIN_VND)}</b></dd></div></dl>
+    <div class="caution">${icon('info')}<p>${w.demo}</p></div><div class="modal-foot"><button class="btn-plain" data-act="close-modal">${db().rooms.back}</button><button class="btn-dark" data-act="pay">${w.paid}</button></div>`, 'confirm');
+}
 
 /* ---------- auth ---------- */
 let termsRead = false;
@@ -324,7 +439,8 @@ async function submitAuth(form) {
   try {
     me = await api(form.dataset.kind, v);
     if (form.dataset.kind === 'register') toast(db().created);
-    location.hash = me.role === 'Admin' ? '#/admin' : '#/';
+    location.hash = me.role === 'Admin' ? '#/admin' : returnTo || '#/';
+    returnTo = '';
   } catch (e) { show(errorText(e)); }
   button.disabled = false;
 }
@@ -339,9 +455,6 @@ function openTerms() {
 }
 const forgotPage = {
   html: () => { const f = t.auth.forgotPassword, c = t.auth.common; return `<main class="notice"><div class="notice-card"><span class="badge-icon">${icon('mail', 24)}</span><h1>${f.heading}</h1><p>${f.subtitle}</p><form id="forgot-form" novalidate>${field('email', c.emailLabel, c.emailPlaceholder, 'email').replace(' *', '')}<div class="error" role="alert" hidden></div><button class="btn-main" type="submit">${f.sendLink}</button></form><a class="back-link" href="#/login">${icon('arrowLeft', 14)} <span>${f.backToLogin}</span></a></div></main>`; },
-};
-const checkEmailPage = {
-  html: () => { const c = t.auth.checkEmail; return `<main class="notice"><div class="notice-card center"><span class="badge-icon">${icon('mail', 24)}</span><h1>${c.heading}</h1><p>${c.sentTo}<br><b>${c.fallbackInbox}</b></p><div class="expiry">${icon('info', 16)} ${c.linkExpiry}</div><a class="btn-main compact" href="#/login">${t.auth.common.continueToLogin} ${icon('arrowRight', 16)}</a></div></main>`; },
 };
 const notFoundPage = {
   html: () => { const n = t.auth.notFound; return `<main class="lost"><div><h1>4<span>0</span>4</h1><div class="lost-card"><span class="compass">🧭</span><h2>${n.heading}</h2><p>${n.subtitle}</p></div><div class="lost-actions"><button data-act="go-back">${icon('arrowLeft', 16)} ${n.goBack}</button><a href="#/">${icon('home', 16)} ${n.dashboard}</a></div></div></main>`; },
@@ -416,7 +529,7 @@ function refreshBooking() {
     ${booking.view === 'grid' ? gridHtml(slots) : slotCards(slots)}`;
 }
 const bookingPage = {
-  html: () => `${header()}<main class="booking"><div class="booking-head"><div><h1>${t.booking.pageTitle}</h1><p>${t.booking.pageSubtitle}</p></div><button class="btn-dark big" data-act="add-slot">${icon('plus', 18)} ${t.booking.addAvailability}</button></div><div id="booking"></div></main>${footer()}`,
+  html: () => `${header()}<main class="booking"><div class="booking-head"><div><h1>${t.booking.pageTitle}</h1><span class="tag sample">${db().sample}</span><p>${t.booking.pageSubtitle}</p></div><button class="btn-dark big" data-act="add-slot">${icon('plus', 18)} ${t.booking.addAvailability}</button></div><div id="booking"></div></main>${footer()}`,
   init: refreshBooking,
 };
 /* Merge neighbouring selected hours ("2026-12-24_9") into ranges. */
@@ -517,26 +630,21 @@ const openAddTour = () => {
   openModal(`${closeButton(t.booking.closeDialog)}<form id="tour-form"><span class="pill">${a.pill}</span><h2 id="modal-title" class="big-title">${a.title}</h2><p class="sub">${a.description}</p><label>${a.overviewLink}<input name="url" type="url" required placeholder="${a.overviewPlaceholder}"></label><label>${a.note}<textarea name="note" rows="4" placeholder="${a.notePlaceholder}"></textarea></label><div class="modal-foot"><button type="button" class="btn-pill" data-act="close-modal">${a.cancel}</button><button class="btn-tour plain" type="submit">${a.submit}</button></div></form>`, 'add-tour');
 };
 
-/* ---------- SparNow wizard ---------- */
-const now = { step: 'welcome', stage: 0, skip: false, picks: {} };
-const NOW_STEPS = ['welcome', 'rules', 'goal', 'participation', 'schedule', 'loading', 'result'];
+/* ---------- SparNow ---------- */
+const now = { step: 'welcome', stage: 0, skip: false };
+const NOW_STEPS = ['welcome', 'loading', 'result'];
 function refreshNow() {
   const n = t.sparnow, step = now.step, i = NOW_STEPS.indexOf(step);
-  const progress = step === 'result' ? 7 : i + (step === 'loading' ? now.stage : 0);
+  const progress = step === 'result' ? 4 : i + now.stage;
   const next = (label = n.actions.continue) => `<button class="now-next" data-act="now-next">${label}${icon('right', 18)}</button>`;
   const skip = `<a class="now-skip" href="#/spars" ${now.skip ? '' : 'hidden'}>${n.actions.skip}</a>`;
   const foot = (a, b) => `<div class="now-foot">${a}${b}</div>`;
-  const ask = (q, body, noSkip) => `<div class="now-ask"><img src="assets/mascot.svg" alt=""><p class="bubble left">${q}</p></div><div class="now-mid">${body}</div>${foot(noSkip ? '<span></span>' : skip, next())}`;
   const hero = (text, cls = '') => `<div class="now-mid column"><p class="bubble">${text}</p><img class="${cls}" src="assets/mascot.svg" alt=""></div>`;
   let html;
   if (step === 'welcome') html = hero(n.welcome.greeting) + foot(`<a class="now-skip" href="#/">${n.actions.return}</a>`, next());
-  else if (step === 'schedule') {
-    const today = new Date();
-    html = ask(n.schedule.question, `<div class="dates">${Array.from({ length: 7 }, (_, k) => { const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + k); return `<button data-act="now-pick" data-value="${k}" aria-pressed="${(now.picks.schedule ?? '1') === String(k)}"><small>${n.schedule.weekdays[d.getDay()]}</small><b>${d.getDate()}/${d.getMonth() + 1}</b></button>`; }).join('')}</div>`);
-  } else if (step === 'loading') html = `<div class="now-mid column loading"><img class="hero" src="assets/mascot.svg" alt=""><p>${n.loading.stages[now.stage]}</p><div class="dots">${n.loading.stages.map((_, k) => `<i class="${k === now.stage ? 'on' : ''}"></i>`).join('')}</div></div>`;
-  else if (step === 'result') html = hero(fill(n.result.message, { count: SPARS.length }), 'hero') + foot(skip, next(n.result.cta));
-  else html = ask(n[step].question, `<div class="choices">${n[step].options.map((o, k) => `<button data-act="now-pick" data-value="${o.value}" aria-pressed="${(now.picks[step] ?? n[step].options[0].value) === o.value}">${o.label}</button>`).join('')}</div>`, step === 'rules');
-  $('#now').innerHTML = `<div class="progress"><div><i style="width:${progress / 7 * 100}%"></i></div></div>${html}`;
+  else if (step === 'loading') html = `<div class="now-mid column loading"><img class="hero" src="assets/mascot.svg" alt=""><p>${n.loading.stages[now.stage]}</p><div class="dots">${n.loading.stages.map((_, k) => `<i class="${k === now.stage ? 'on' : ''}"></i>`).join('')}</div></div>`;
+  else html = hero(fill(n.result.message, { count: spars.all?.filter(isAhead).length ?? 0 }), 'hero') + foot(skip, next(n.result.cta));
+  $('#now').innerHTML = `<div class="progress"><div><i style="width:${progress / 4 * 100}%"></i></div></div>${html}`;
 }
 function nowNext() {
   if (now.step === 'result') { location.hash = me ? '#/' : '#/login'; return; }
@@ -551,8 +659,9 @@ function runLoading() {
 const nowPage = {
   html: () => '<main id="now" class="now"></main>',
   init(_, fresh) {
-    if (fresh) Object.assign(now, { step: 'welcome', stage: 0, skip: false, picks: {} });
+    if (fresh) Object.assign(now, { step: 'welcome', stage: 0, skip: false });
     refreshNow();
+    loadSpars();
     if (now.step === 'loading') runLoading();
     if (!now.skip) later(() => { now.skip = true; const s = $('.now-skip[hidden]'); if (s) s.hidden = false; }, 5000);
   },
@@ -614,14 +723,15 @@ const adminPage = {
 
 /* ---------- router ---------- */
 const ROUTES = {
-  '': homePage, dashboard: homePage, login: authPage('login'), register: authPage('register'), 'forgot-password': forgotPage, 'check-your-email': checkEmailPage,
-  spars: sparsPage, spar: detailPage, 'spar-booking': bookingPage, tournaments: tourPage, sparnow: nowPage, data: dataPage, admin: adminPage, privacy: legalPage, terms: legalPage,
+  '': homePage, dashboard: homePage, login: authPage('login'), register: authPage('register'), 'forgot-password': forgotPage,
+  spars: sparsPage, spar: detailPage, 'spar-booking': bookingPage, tournaments: tourPage, sparnow: nowPage, data: dataPage, admin: adminPage, 'top-up': walletPage, privacy: legalPage, terms: legalPage,
 };
 function render() {
   cleanups.forEach(fn => fn());
   cleanups = [];
   closeModal();
-  const path = location.hash.replace(/^#\/?/, ''), [name, id] = path.split('/');
+  const path = location.hash.replace(/^#\/?/, ''), [name, id, via] = path.split('/');
+  if (name === 'spar' && via === 'invite') invites.add(id);
   const fresh = path !== previousPath;
   const page = Object.hasOwn(ROUTES, name) ? ROUTES[name] : notFoundPage;
   document.documentElement.lang = lang;
@@ -645,7 +755,24 @@ function keepFocus(el, refresh) {
 const ACTIONS = {
   lang() { lang = lang === 'vi' ? 'en' : 'vi'; t = COPY[lang]; store.set('debatiom_lang', lang); render(); $('.flag')?.focus({ preventScroll: true }); },
   'close-modal': closeModal,
-  'need-login'() { if (me) toast(db().notBuilt); else location.hash = '#/login'; },
+  'need-login'() { if (me) { toast(db().notBuilt); return; } returnTo = location.hash; location.hash = '#/login'; },
+  'create-room'() { openRoomForm(); },
+  'ask-room'(el) { askRoom(el.dataset); },
+  async 'do-room'(el) {
+    const { kind, id, booking } = el.dataset, r = db().rooms;
+    el.disabled = true;
+    const done = await change(kind, { spar: id, booking, invited: invites.has(id) });
+    closeModal();
+    if (!me) return;
+    await loadSpars();
+    if (done) toast(kind === 'join' && spars.all.find(s => s.id === id)?.status ? r.done.confirmed : r.done[kind]);
+  },
+  async pay(el) {
+    el.disabled = true;
+    const done = await change('top-up', order);
+    closeModal();
+    if (done) { toast(fill(db().wallet.done, { n: order.coins })); refreshWallet(); }
+  },
   async logout() {
     try { await api('logout', {}); } catch (e) { toast(errorText(e)); return; }
     me = null;
@@ -657,20 +784,17 @@ const ACTIONS = {
   async 'admin-page'(el) { const { value } = el.dataset; admin.page += Number(value); await refreshAdmin(); $(`[data-act="admin-page"][data-value="${value}"]`)?.focus({ preventScroll: true }); },
   'go-back'() { if (history.length > 1) history.back(); else location.hash = '#/'; },
   'open-spar'(el, e) { if (!e.target.closest('.has-tip, .join')) location.hash = `#/spar/${el.dataset.id}`; },
-  'join-menu'(el) { const m = el.nextElementSibling, open = m.hidden; closeMenus(); m.hidden = !open; el.setAttribute('aria-expanded', open); },
   tab(el) {
     /* The tabs offer different filters, so none may stay active unseen. */
-    if (home.tab !== el.dataset.value) { home.tab = el.dataset.value; home.page = 1; ACTIONS['clear-filters'](); }
-    if (home.tab === 'history' && !home.past) loadPast();
+    if (home.tab !== el.dataset.value) { home.tab = el.dataset.value; home.page = 1; ACTIONS['clear-filters'](); if (home.tab === 'history' && !spars.whole) loadSpars(); }
   },
   'toggle-filters'() { home.open = !home.open; refreshHome(); },
   'clear-filters'() { Object.keys(home.filters).forEach(k => { home.filters[k] = []; }); home.page = 1; refreshHome(); },
   collapse(el) { const k = el.dataset.key; if (!home.collapsed.delete(k)) home.collapsed.add(k); keepFocus(el, refreshHome); },
   filter(el) { home.page = 1; toggleIn(home.filters[el.dataset.key], el.dataset.value); keepFocus(el, refreshHome); },
   quick(el) { home.quick[el.dataset.key] = el.dataset.value; keepFocus(el, () => { $('#quick-form').innerHTML = quickHtml(); }); },
-  'spars-format'(el) { sparsView.format = el.dataset.value; sparsView.page = 1; refreshSpars(); },
   page(el) { sparsView.page += Number(el.dataset.value); refreshSpars(); },
-  async share() { try { await navigator.clipboard.writeText(location.href); toast(t.detail.sparLinkCopied); } catch { toast(location.href); } },
+  async share() { const link = `${location.origin}/#/spar/${roomId}/invite`; try { await navigator.clipboard.writeText(link); toast(t.detail.sparLinkCopied); } catch { toast(link); } },
   'toggle-pw'(el) { const i = el.previousElementSibling, show = i.type === 'password'; i.type = show ? 'text' : 'password'; el.innerHTML = icon(show ? 'eyeOff' : 'eye', 18); el.setAttribute('aria-pressed', show); },
   google() { toast(db().noGoogle); },
   terms: openTerms,
@@ -694,12 +818,9 @@ const ACTIONS = {
   jargon: openJargon,
   burger(el) { const m = $('.tour-mobile'); m.hidden = !m.hidden; el.setAttribute('aria-expanded', !m.hidden); },
   'now-next': nowNext,
-  'now-pick'(el) { now.picks[now.step] = el.dataset.value; keepFocus(el, refreshNow); },
 };
-function closeMenus() { $$('.menu:not([hidden])').forEach(m => { m.hidden = true; m.previousElementSibling.setAttribute('aria-expanded', 'false'); }); }
 
 document.addEventListener('click', e => {
-  if (!e.target.closest('.join')) closeMenus();
   if (tour.menu && !e.target.closest('#tour-status') && $('#tour-status')) { tour.menu = false; refreshTour(); }
   const el = e.target.closest('[data-act]');
   if (el && !e.target.closest('a[href]')) ACTIONS[el.dataset.act](el, e);
@@ -727,6 +848,12 @@ document.addEventListener('input', e => {
   if (id === 'spars-search') { sparsView.query = value; sparsView.page = 1; refreshSpars(); }
   if (id === 'tour-search') { tour.query = value; refreshTour(); }
   if (e.target.closest('.quick-date')) home.quick.date = value;
+  /* The end follows the start until someone sets it. */
+  if (e.target.closest('#room-form')) {
+    if (id === 'f-end') e.target.dataset.set = 'yes';
+    if (id === 'f-start' && value && !$('#f-end').dataset.set) $('#f-end').value = plusTwoHours(value);
+    endHint();
+  }
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'book-format') { booking.format = e.target.value; refreshBooking(); $('#book-format').focus(); }
@@ -736,7 +863,14 @@ document.addEventListener('change', e => {
 document.addEventListener('submit', e => {
   e.preventDefault();
   const form = e.target;
-  if (form.id === 'quick-form') ACTIONS['need-login']();
+  if (form.id === 'quick-form') {
+    const q = home.quick, at = q.time === 'custom' ? new Date(`${q.date}T00:00`) : new Date();
+    if (q.time === 'weekend' && at.getDay()) at.setDate(at.getDate() + 6 - at.getDay());
+    at.setHours(20, 0, 0, 0);
+    openRoomForm({ fee: q.fee, at });
+  }
+  if (form.id === 'room-form') submitRoom(form);
+  if (form.id === 'topup-form') openPayment(form);
   if (form.id === 'auth-form') submitAuth(form);
   if (form.id === 'forgot-form') {
     const ok = form.email.value.trim(), box = $('.error', form);
@@ -763,7 +897,6 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if ($('#modal').innerHTML) closeModal();
     else if (home.open && $('#filters')) { home.open = false; refreshHome(); $('.filter-btn').focus(); }
-    closeMenus();
   }
   /* Keep Tab inside an open dialog. */
   if (e.key === 'Tab' && $('.modal')) {

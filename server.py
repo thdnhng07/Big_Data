@@ -15,19 +15,24 @@ import re
 import secrets
 import sqlite3
 import sys
-from contextlib import closing
-from datetime import datetime
-from http.cookies import SimpleCookie
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
+
+try:
+    import bcrypt  # only the accounts imported from the sheet need it
+except ImportError:
+    bcrypt = None
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / 'debatiom.db'
 # Parents before children, so foreign keys hold while importing.
 TABLES = ['User', 'Debater', 'Judge', 'Spar_Details', 'Spar_Booking', 'Transaction', 'Site_Visit']
 PAGE = 25
+ThreadingHTTPServer.request_queue_size = 128  # the default of 5 drops connections when several people click at once
 
 CHOICES = {
     'city': ['Hanoi', 'Ho Chi Minh City', 'Hai Phong', 'Da Nang', 'Can Tho', 'Hue', 'Other'],
@@ -35,7 +40,21 @@ CHOICES = {
     'experience': ['Novice', 'Intermediate', 'Advanced'],
     'channel': ['Facebook', 'TikTok', 'Google', 'FriendReferral', 'SchoolClub', 'Other'],
     'judgeLevel': ['Regional', 'National', 'International'],
+    'feeMode': ['Free', 'Paid'],
+    'language': ['English', 'Vietnamese'],
+    'motionType': ['Prepared', 'Impromptu'],
+    'motionTopic': ['Education', 'Society', 'Technology', 'Economics', 'Environment', 'Politics'],
+    'method': ['BankApp', 'EWallet'],
 }
+
+# The rules of the product description (tab 26/12).
+FEE = 59  # coins per debater in a Paid spar
+MIN_DEBATERS, MAX_DEBATERS = 4, 6
+CREATE_AHEAD = timedelta(hours=2)
+JOIN_CLOSES = timedelta(minutes=15)
+SEATS = [(side, position) for position in (1, 2, 3) for side in ('Proposition', 'Opposition')]
+COIN_VND = 1000
+PACKS = [50, 100, 200, 500]
 
 
 class Refused(Exception):
@@ -49,7 +68,50 @@ def connect(path=None):
     db = sqlite3.connect(path or DB, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys = ON')
+    # SQLite's own lower() only changes A-Z, so a search for "đ" would miss "Đ".
+    db.create_function('lower', 1, lambda value: value.lower() if isinstance(value, str) else value, deterministic=True)
     return db
+
+
+@contextmanager
+def writing(db):
+    """One change at a time, saved completely or not at all."""
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        yield
+        db.execute('COMMIT')
+    except BaseException:
+        db.execute('ROLLBACK')
+        raise
+
+
+def upgrade(db):
+    """Databases made before spar rooms do not allow an empty Spar_Status. Rebuilds that table, after a backup.
+    Also adds the indexes that older databases lack."""
+    for column in ('Debater', 'Judge'):
+        db.execute(f'CREATE INDEX IF NOT EXISTS bookings_by_{column.lower()} ON Spar_Booking ({column}_ID)')
+    status = next(c for c in db.execute('PRAGMA table_info(Spar_Details)') if c['name'] == 'Spar_Status')
+    if not status['notnull']:
+        return None
+    backup = DB.with_name(DB.name + '.backup')
+    if backup.exists():
+        sys.exit(f'The database needs an update, but {backup.name} is in the way. Move that file first.')
+    backup.touch(0o600)
+    with closing(sqlite3.connect(backup)) as copy:
+        db.backup(copy)
+    with closing(sqlite3.connect(':memory:')) as fresh:
+        fresh.executescript((ROOT / 'schema.sql').read_text())
+        table = fresh.execute("SELECT sql FROM sqlite_master WHERE name = 'Spar_Details'").fetchone()[0]
+    db.execute('PRAGMA foreign_keys = OFF')  # the bookings and transactions point at this table while it is replaced
+    with writing(db):
+        db.execute(table.replace('Spar_Details', 'Spar_Details_new', 1))
+        db.execute('INSERT INTO Spar_Details_new SELECT * FROM Spar_Details')
+        db.execute('DROP TABLE Spar_Details')
+        db.execute('ALTER TABLE Spar_Details_new RENAME TO Spar_Details')
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise sqlite3.IntegrityError('the update would break links between tables')
+    db.execute('PRAGMA foreign_keys = ON')
+    return backup
 
 
 # ---------- passwords ----------
@@ -60,9 +122,9 @@ def hash_password(password, salt=None):
 
 
 def check_password(password, stored):
-    # Accounts from the sheet have bcrypt hashes, which Python cannot check without an extra package.
     if not stored.startswith('scrypt$'):
-        return False
+        # bcrypt reads 72 bytes at most, and newer versions refuse longer passwords.
+        return bool(bcrypt) and bcrypt.checkpw(password.encode()[:72], stored.encode())
     return hmac.compare_digest(hash_password(password, stored.split('$')[1]), stored)
 
 
@@ -84,7 +146,8 @@ def import_rows(db, sheets):
                 raise ValueError(f'the sheet has no "{table}" tab')
             header, *rows = sheets[table]
             columns = [c['name'] for c in db.execute(f'PRAGMA table_info("{table}")')]
-            if [h for h in header if h] != columns:
+            # Blank columns are only harmless after the last one: anywhere else they would shift the values.
+            if list(header[:len(columns)]) != columns or any(header[len(columns):]):
                 raise ValueError(f'the columns of "{table}" do not match the ERD: expected {columns}')
             rows = [[clean(v) for v in row[:len(columns)]] for row in rows if any(v not in (None, '') for v in row)]
             db.executemany(f'INSERT INTO "{table}" VALUES ({",".join("?" * len(columns))})', rows)
@@ -151,7 +214,8 @@ def register(db, data):
     if role not in ('Debater', 'Judge'):
         raise Refused('invalid')
     name, username, email, city = text(data, 'fullName'), text(data, 'username', 30), text(data, 'email', 254), choice(data, 'city')
-    if not re.fullmatch(r'\w{3,30}', username):
+    # Only a-z: SQLite ignores case for those letters alone, so "Đạt" and "đạt" would be two people.
+    if not re.fullmatch(r'\w{3,30}', username, re.ASCII):
         raise Refused('username_invalid')
     if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         raise Refused('email_invalid')
@@ -166,8 +230,7 @@ def register(db, data):
             raise Refused('years_invalid')
         details = [choice(data, 'judgeLevel'), int(years)]
     hashed = hash_password(password)
-    db.execute('BEGIN IMMEDIATE')  # one sign-up at a time, so two cannot take the same ID
-    try:
+    with writing(db):  # one sign-up at a time, so two cannot take the same ID
         for column, value in (('Username', username), ('Email', email)):
             if db.execute(f'SELECT 1 FROM "User" WHERE {column} = ?', [value]).fetchone():
                 raise Refused(f'{column.lower()}_taken', 409)
@@ -176,10 +239,6 @@ def register(db, data):
         db.execute('INSERT INTO "User" VALUES (?,?,?,?,?,?,?,?)',
                    [user_id, name, username, email, hashed, role, city, clean(datetime.now())])
         db.execute(f'INSERT INTO {role} VALUES ({",".join("?" * (len(details) + 1))})', [user_id, *details])
-        db.execute('COMMIT')
-    except BaseException:
-        db.execute('ROLLBACK')
-        raise
     return {'id': user_id, 'name': name, 'role': role}
 
 
@@ -196,8 +255,8 @@ def login(db, data):
 
 
 def create_admin(db, username, password):
-    if not re.fullmatch(r'\w{3,30}', username):
-        raise ValueError('The username needs 3 to 30 letters, digits or underscores.')
+    if not re.fullmatch(r'\w{3,30}', username, re.ASCII):
+        raise ValueError('The username needs 3 to 30 characters: a-z, digits or underscores.')
     if len(password) < 8:
         raise ValueError('The password needs at least 8 characters.')
     if db.execute('SELECT 1 FROM Admin WHERE Username = ?', [username]).fetchone():
@@ -205,19 +264,242 @@ def create_admin(db, username, password):
     db.execute('INSERT INTO Admin VALUES (?, ?)', [username, hash_password(password)])
 
 
+def profile(db, user):
+    """What the browser may know about the signed-in account."""
+    if user and user['role'] == 'Debater':
+        return {**user, 'balance': balance(db, user['id'])}
+    return user
+
+
+# ---------- coins ----------
+def balance(db, debater):
+    return db.execute('SELECT Current_Balance FROM Debater WHERE Debater_ID = ?', [debater]).fetchone()[0]
+
+
+def held(db, debater):
+    """Coins promised to open spars. They are only taken when the spar is confirmed."""
+    return db.execute("""SELECT COALESCE(SUM(s.Fee_Coins), 0) FROM Spar_Booking b JOIN Spar_Details s USING (Spar_ID)
+        WHERE b.Debater_ID = ? AND b.Booking_Status = 'Accepted' AND s.Spar_Status IS NULL""", [debater]).fetchone()[0]
+
+
+def next_id(db, table, column, letter, width):
+    last = db.execute(f'SELECT MAX(CAST(SUBSTR({column}, 2) AS INTEGER)) FROM "{table}"').fetchone()[0]
+    return f'{letter}{(last or 0) + 1:0{width}d}'
+
+
+def move_coins(db, debater, kind, coins, now, spar=None, payment=(None, None, None)):
+    """Changes the balance and records it. Always inside writing()."""
+    after = balance(db, debater) + (coins if kind == 'Top_Up' else -coins)
+    db.execute('UPDATE Debater SET Current_Balance = ? WHERE Debater_ID = ?', [after, debater])
+    db.execute('INSERT INTO "Transaction" VALUES (?,?,?,?,?,?,?,?,?,?)',
+               [next_id(db, 'Transaction', 'Transaction_ID', 'T', 5), debater, spar, kind, coins, after, clean(now), *payment])
+
+
+def top_up(db, user, data):
+    """shortcut: no money moves. Replace with a PayOS order, and add the coins only when PayOS confirms it, before going online."""
+    if user['role'] != 'Debater':
+        raise Refused('forbidden', 403)
+    coins, method = data.get('coins'), choice(data, 'method')
+    if type(coins) is not int or coins not in PACKS:
+        raise Refused('invalid')
+    now = datetime.now()
+    with writing(db):
+        prefix = f'DEMO{now:%y%m%d}'  # payments in the sheet start with PAY
+        today = db.execute('SELECT COUNT(*) FROM "Transaction" WHERE Payment_Reference LIKE ?', [prefix + '%']).fetchone()[0]
+        move_coins(db, user['id'], 'Top_Up', coins, now, payment=(coins * COIN_VND, method, f'{prefix}{today + 1:04d}'))
+
+
+def wallet(db, user):
+    if not user or user['role'] != 'Debater':
+        raise Refused('forbidden', 403)
+    return {'balance': balance(db, user['id']), 'held': held(db, user['id']), 'transactions': [dict(row) for row in db.execute(
+        """SELECT t.Transaction_Type, t.Amount, t.Current_Balance, t.Timestamp, t.Amount_VND, t.Payment_Method, t.Spar_ID, s.Motion_Topic
+           FROM "Transaction" t LEFT JOIN Spar_Details s USING (Spar_ID) WHERE t.Debater_ID = ? ORDER BY t.Transaction_ID DESC""", [user['id']])]}
+
+
+# ---------- spar rooms ----------
+def accepted(db, spar_id):
+    """(judges, debaters) who are in the spar."""
+    return tuple(db.execute("""SELECT COUNT(Judge_ID), COUNT(Debater_ID) FROM Spar_Booking
+        WHERE Spar_ID = ? AND Booking_Status = 'Accepted'""", [spar_id]).fetchone())
+
+
+def close(db, spar_id, reason):
+    db.execute("UPDATE Spar_Details SET Spar_Status = 'Cancelled', Cancel_Reason = ? WHERE Spar_ID = ?", [reason, spar_id])
+    db.execute("UPDATE Spar_Booking SET Booking_Status = 'Rejected' WHERE Spar_ID = ? AND Booking_Status = 'Accepted' AND Is_Host = 0", [spar_id])
+
+
+def expire(db):
+    """Cancels spars that reached their start time without enough people. Runs before every read and change, so no timer is needed."""
+    late = "SELECT Spar_ID FROM Spar_Details WHERE Spar_Status IS NULL AND Start_Time <= ?"
+    if not db.execute(late, [clean(datetime.now())]).fetchone():
+        return
+    with writing(db):
+        for (spar_id,) in db.execute(late, [clean(datetime.now())]).fetchall():
+            judges, debaters = accepted(db, spar_id)
+            close(db, spar_id, 'TooFewDebaters' if judges else 'NoJudge' if debaters >= MIN_DEBATERS else 'NoJudgeTooFewDebaters')
+
+
+def clash(db, user, start, end, fee):
+    """Why this person cannot take a spar at this time and price, or None."""
+    if db.execute(f"""SELECT 1 FROM Spar_Booking b JOIN Spar_Details s USING (Spar_ID) WHERE b.{user['role']}_ID = ? AND b.Booking_Status = 'Accepted'
+            AND s.Spar_Status IS NOT 'Cancelled' AND s.Start_Time < ? AND s.End_Time > ?""", [user['id'], end, start]).fetchone():
+        return 'overlap'
+    if fee and user['role'] == 'Debater' and balance(db, user['id']) < held(db, user['id']) + fee:
+        return 'coins'
+    return None
+
+
+def blocker(db, user, spar, now):
+    """Why this person cannot join this spar, or None."""
+    if spar['Spar_Status'] == 'Cancelled':
+        return 'closed'
+    if clean(now + JOIN_CLOSES) > spar['Start_Time']:
+        return 'join_closed'
+    judges, debaters = accepted(db, spar['Spar_ID'])
+    if judges >= 1 if user['role'] == 'Judge' else debaters >= MAX_DEBATERS:
+        return 'full'
+    return clash(db, user, spar['Start_Time'], spar['End_Time'], spar['Fee_Coins'])
+
+
+def book(db, spar_id, user, host, status, now, method=None):
+    booking = next_id(db, 'Spar_Booking', 'Booking_ID', 'B', 5)
+    judge, debater = (user['id'], None) if user['role'] == 'Judge' else (None, user['id'])
+    db.execute('INSERT INTO Spar_Booking VALUES (?,?,?,?,?,?,?,?,NULL,NULL,NULL)', [booking, spar_id, judge, debater, host, status, clean(now), method])
+
+
+def seat_and_charge(db, spar, now):
+    """Gives every accepted debater without a seat the next one, and takes the fee."""
+    taken = {tuple(row) for row in db.execute(
+        "SELECT Team_Side, Speaker_Position FROM Spar_Booking WHERE Spar_ID = ? AND Booking_Status = 'Accepted' AND Team_Side IS NOT NULL", [spar['Spar_ID']])}
+    free = iter([seat for seat in SEATS if seat not in taken])
+    for row in db.execute("""SELECT Booking_ID, Debater_ID FROM Spar_Booking WHERE Spar_ID = ? AND Booking_Status = 'Accepted'
+            AND Debater_ID IS NOT NULL AND Team_Side IS NULL ORDER BY Booking_ID""", [spar['Spar_ID']]).fetchall():
+        db.execute('UPDATE Spar_Booking SET Team_Side = ?, Speaker_Position = ? WHERE Booking_ID = ?', [*next(free), row['Booking_ID']])
+        if spar['Fee_Coins']:
+            move_coins(db, row['Debater_ID'], 'Deduct', spar['Fee_Coins'], now, spar['Spar_ID'])
+
+
+def moment(data, key):
+    try:
+        return datetime.strptime(text(data, key), '%Y-%m-%dT%H:%M')
+    except ValueError:
+        raise Refused('invalid') from None
+
+
+def create_spar(db, user, data):
+    fee_mode, language, motion_type, topic = (choice(data, k) for k in ('feeMode', 'language', 'motionType', 'motionTopic'))
+    start, end, now = moment(data, 'start'), moment(data, 'end'), datetime.now()
+    if start < now + CREATE_AHEAD:
+        raise Refused('too_soon')
+    if not timedelta(0) < end - start <= timedelta(days=1):
+        raise Refused('end_invalid')
+    fee = FEE if fee_mode == 'Paid' else 0
+    with writing(db):
+        problem = clash(db, user, clean(start), clean(end), fee)
+        if problem:
+            raise Refused(problem, 409)
+        spar_id = next_id(db, 'Spar_Details', 'Spar_ID', 'S', 4)
+        db.execute('INSERT INTO Spar_Details VALUES (?,NULL,?,?,?,?,?,?,?,NULL,NULL)', [spar_id, fee_mode, clean(start), clean(end), fee, language, motion_type, topic])
+        book(db, spar_id, user, 1, 'Accepted', now)
+    return spar_id
+
+
+def find_spar(db, data):
+    spar = db.execute('SELECT * FROM Spar_Details WHERE Spar_ID = ?', [text(data, 'spar')]).fetchone()
+    if not spar:
+        raise Refused('not_found', 404)
+    return spar
+
+
+def join_spar(db, user, data):
+    method = 'InviteLink' if data.get('invited') is True else 'Search'
+    with writing(db):
+        spar, now = find_spar(db, data), datetime.now()
+        if db.execute(f"SELECT 1 FROM Spar_Booking WHERE Spar_ID = ? AND {user['role']}_ID = ?", [spar['Spar_ID'], user['id']]).fetchone():
+            raise Refused('joined_before', 409)
+        problem = blocker(db, user, spar, now)
+        if problem in ('closed', 'join_closed'):
+            raise Refused(problem, 409)
+        # An attempt that is full, overlapping or short of coins is kept as Rejected, so it must be saved before refusing.
+        book(db, spar['Spar_ID'], user, 0, 'Rejected' if problem else 'Accepted', now, method)
+        if not problem:
+            judges, debaters = accepted(db, spar['Spar_ID'])
+            if not spar['Spar_Status'] and judges and debaters >= MIN_DEBATERS:
+                db.execute("UPDATE Spar_Details SET Spar_Status = 'Confirmed', Confirmed_At = ? WHERE Spar_ID = ?", [clean(now), spar['Spar_ID']])
+                seat_and_charge(db, spar, now)
+            elif spar['Spar_Status']:
+                seat_and_charge(db, spar, now)
+    if problem:
+        raise Refused(problem, 409)
+    return spar['Spar_ID']
+
+
+def own_booking(db, user, spar, host):
+    """The person's accepted booking in a spar that is still open."""
+    row = db.execute(f"""SELECT * FROM Spar_Booking WHERE Spar_ID = ? AND {user['role']}_ID = ? AND Booking_Status = 'Accepted' AND Is_Host = ?""",
+                     [spar['Spar_ID'], user['id'], host]).fetchone()
+    if not row:
+        raise Refused('forbidden', 403)
+    if spar['Spar_Status']:
+        raise Refused('not_open', 409)
+    return row
+
+
+def leave_spar(db, user, data):
+    with writing(db):
+        spar = find_spar(db, data)
+        db.execute("UPDATE Spar_Booking SET Booking_Status = 'Exited' WHERE Booking_ID = ?", [own_booking(db, user, spar, 0)['Booking_ID']])
+    return spar['Spar_ID']
+
+
+def remove_person(db, user, data):
+    with writing(db):
+        spar = find_spar(db, data)
+        own_booking(db, user, spar, 1)
+        if not db.execute("""UPDATE Spar_Booking SET Booking_Status = 'Rejected' WHERE Spar_ID = ? AND Booking_ID = ? AND Is_Host = 0
+                AND Booking_Status = 'Accepted'""", [spar['Spar_ID'], text(data, 'booking')]).rowcount:
+            raise Refused('not_found', 404)
+    return spar['Spar_ID']
+
+
+def cancel_spar(db, user, data):
+    with writing(db):
+        spar = find_spar(db, data)
+        own_booking(db, user, spar, 1)
+        close(db, spar['Spar_ID'], 'HostCancelled')
+    return spar['Spar_ID']
+
+
+# Changes that need a signed-in debater or judge.
+ACTIONS = {'/api/spars': create_spar, '/api/join': join_spar, '/api/leave': leave_spar, '/api/remove': remove_person, '/api/cancel': cancel_spar, '/api/top-up': top_up}
+
+
 # ---------- reading ----------
-def spars(db):
-    """Every spar in the database with its accepted people, newest first. No contact details."""
-    people = {}
-    for row in db.execute('''SELECT b.Spar_ID, b.Is_Host, u.Full_Name, u.Username, u.User_Type,
+def spars(db, user, everything=False):
+    """Upcoming spars and the person's own, or every spar. Newest first, with the accepted people and what the
+    signed-in person can do. No contact details."""
+    now, people, mine = datetime.now(), {}, {}
+    wanted, args = 'SELECT Spar_ID FROM Spar_Details', []
+    if not everything:
+        wanted, args = f"{wanted} WHERE Start_Time > ? AND Spar_Status IS NOT 'Cancelled'", [clean(now)]
+    member = user and user['role'] != 'Admin'
+    if member:
+        mine = {row['Spar_ID']: {'status': row['Booking_Status'], 'host': bool(row['Is_Host'])} for row in db.execute(
+            f"SELECT * FROM Spar_Booking WHERE {user['role']}_ID = ?", [user['id']])}
+        if not everything:
+            wanted, args = f"{wanted} UNION SELECT Spar_ID FROM Spar_Booking WHERE {user['role']}_ID = ?", [*args, user['id']]
+    for row in db.execute(f'''SELECT b.Spar_ID, b.Booking_ID, b.Is_Host, b.Team_Side, b.Speaker_Position, u.Full_Name, u.Username, u.User_Type,
             COALESCE(d.Experience_Level, j.Judge_Level) AS Level
             FROM Spar_Booking b JOIN "User" u ON u.User_ID = COALESCE(b.Debater_ID, b.Judge_ID)
             LEFT JOIN Debater d ON d.Debater_ID = u.User_ID LEFT JOIN Judge j ON j.Judge_ID = u.User_ID
-            WHERE b.Booking_Status = 'Accepted' ORDER BY b.Is_Host DESC, b.Created_At'''):
+            WHERE b.Booking_Status = 'Accepted' AND b.Spar_ID IN ({wanted}) ORDER BY b.Is_Host DESC, b.Booking_ID''', args):
         people.setdefault(row['Spar_ID'], []).append(
-            {'name': row['Full_Name'], 'username': row['Username'], 'level': row['Level'], 'type': row['User_Type'], 'host': bool(row['Is_Host'])})
-    return [{**dict(row), 'people': people.get(row['Spar_ID'], [])}
-            for row in db.execute('SELECT * FROM Spar_Details ORDER BY Start_Time DESC, Spar_ID DESC')]
+            {'name': row['Full_Name'], 'username': row['Username'], 'level': row['Level'], 'type': row['User_Type'], 'host': bool(row['Is_Host']),
+             'booking': row['Booking_ID'], 'side': row['Team_Side'], 'position': row['Speaker_Position']})
+    return [{**dict(row), 'people': people.get(row['Spar_ID'], []), 'mine': mine.get(row['Spar_ID']),
+             'blocker': blocker(db, user, row, now) if member and row['Spar_ID'] not in mine and row['Start_Time'] > clean(now) else None}
+            for row in db.execute(f'SELECT * FROM Spar_Details WHERE Spar_ID IN ({wanted}) ORDER BY Start_Time DESC, Spar_ID DESC', args)]
 
 
 GROUPS = [
@@ -253,7 +535,7 @@ def stats(db):
             f'SELECT {column}, COUNT(*) FROM "{table}" WHERE {column} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1')]}
             for table, columns in GROUPS for column in columns],
         'numbers': numbers,
-        'period': list(db.execute('SELECT MIN(Visit_Start), (SELECT MAX(Start_Time) FROM Spar_Details) FROM Site_Visit').fetchone()),
+        'period': list(db.execute('SELECT MIN(Visit_Start), (SELECT MAX(Start_Time) FROM Spar_Details WHERE Start_Time <= ?) FROM Site_Visit', [clean(datetime.now())]).fetchone()),
     }
 
 
@@ -302,11 +584,14 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith('/api/'):
             return self.static(path)
         user = SESSIONS.get(self.token())
-        if path == '/api/me':
-            return self.send(200, user)
         with closing(connect()) as db:
+            if path == '/api/me':
+                return self.send(200, profile(db, user))
+            expire(db)
             if path == '/api/spars':
-                return self.send(200, spars(db))
+                return self.send(200, spars(db, user, everything=url.query == 'all=1'))
+            if path == '/api/wallet':
+                return self.send(200, wallet(db, user))
             if path == '/api/stats':
                 return self.send(200, stats(db))
             if path.startswith('/api/admin/'):
@@ -335,20 +620,32 @@ class Handler(BaseHTTPRequestHandler):
             SESSIONS.pop(self.token(), None)
             self.new_cookie = 'session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
             return self.send(200, None)
+        if url.path in ACTIONS:
+            user = SESSIONS.get(self.token())
+            if not user:
+                raise Refused('signin', 401)
+            if user['role'] == 'Admin':
+                raise Refused('forbidden', 403)
+            with closing(connect()) as db:
+                expire(db)
+                spar = ACTIONS[url.path](db, user, data)
+                return self.send(200, {'spar': spar, 'me': profile(db, user)})
         action = {'/api/register': register, '/api/login': login}.get(url.path)
         if not action:
             raise Refused('not_found', 404)
         with closing(connect()) as db:
             user = action(db, data)
+            shown = profile(db, user)
         SESSIONS.pop(self.token(), None)
         token = secrets.token_urlsafe(32)
         SESSIONS[token] = user
         self.new_cookie = f'session={token}; Path=/; HttpOnly; SameSite=Strict'
-        self.send(200, user)
+        self.send(200, shown)
 
     def token(self):
-        cookie = SimpleCookie(self.headers.get('Cookie', '')).get('session')
-        return cookie.value if cookie else None
+        # Other sites on localhost share their cookies with this one. SimpleCookie gives up at the first one it cannot read.
+        cookie = re.search(r'(?:^|;)\s*session=([\w-]+)', self.headers.get('Cookie', ''))
+        return cookie[1] if cookie else None
 
     def static(self, path):
         # Only the site's own files: never the database, the source or .git.
@@ -389,6 +686,12 @@ def main():
             except ValueError as error:
                 sys.exit(str(error))
         return print('Admin created. Sign in on the normal sign-in page with this username.')
+    with closing(connect()) as db:
+        backup = upgrade(db)
+    if backup:
+        print(f'Database updated for spar rooms. The old version is kept in {backup.name}.')
+    if not bcrypt:
+        print('Accounts imported from the sheet cannot sign in until you run: python3 -m pip install bcrypt')
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     print(f'Debatiom is running at http://localhost:{args.port}  (Ctrl+C to stop)')
     try:
