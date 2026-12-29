@@ -429,7 +429,7 @@ class ServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             file = f'{folder}/debatiom.db'
             old = sqlite3.connect(file)
-            for table, (header, *rows) in self.sheets().items():
+            for table, (header, *rows) in {**self.sheets(), 'Admin': [['Username', 'Password_Hash'], ['old_boss', 'x']]}.items():
                 old.execute(f'CREATE TABLE "{table}" ({", ".join(header)})')
                 old.executemany(f'INSERT INTO "{table}" VALUES ({",".join("?" * len(header))})', [[str(v) if isinstance(v, datetime) else v for v in row] for row in rows])
             old.commit()
@@ -437,6 +437,7 @@ class ServerTest(unittest.TestCase):
             with mock.patch('builtins.print'):
                 server.import_source(self.db, file)
             self.assertEqual(self.rows('SELECT User_ID, Registered_At FROM "User"'), [('D0001', '2026-01-01 08:00:00')])
+            self.assertEqual(self.rows('SELECT * FROM Admin'), [('old_boss', 'x')])
             with self.assertRaises(SystemExit):
                 server.import_source(self.db, file)
 

@@ -197,7 +197,7 @@ def import_rows(db, sheets):
     """sheets: {table: [header, row, ...]}. All or nothing."""
     db.execute('START TRANSACTION')
     try:
-        for table in TABLES:
+        for table in [*TABLES, 'Admin'] if 'Admin' in sheets else TABLES:
             if table not in sheets:
                 raise ValueError(f'the sheet has no "{table}" tab')
             header, *rows = sheets[table]
@@ -226,7 +226,8 @@ def read_source(source):
     if source.endswith('.db'):
         with closing(sqlite3.connect(f'{Path(source).resolve().as_uri()}?mode=ro', uri=True)) as old:
             sheets = {}
-            for table in TABLES:
+            admins = [name for name, in old.execute("SELECT name FROM sqlite_master WHERE name = 'Admin'")]
+            for table in TABLES + admins:
                 rows = old.execute(f'SELECT * FROM "{table}"')
                 sheets[table] = [[column[0] for column in rows.description], *rows]
             return sheets
@@ -241,7 +242,7 @@ def read_source(source):
     else:
         data = Path(source).read_bytes()
     book = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
-    return {ws.title: list(ws.iter_rows(values_only=True)) for ws in book}
+    return {ws.title: list(ws.iter_rows(values_only=True)) for ws in book if ws.title in TABLES}  # never admins from a sheet
 
 
 def import_source(db, source):
@@ -250,10 +251,13 @@ def import_source(db, source):
     elif db.execute('SELECT 1 FROM "User" LIMIT 1').fetchone():
         sys.exit('This database already has users, so nothing was imported.')
     try:
-        import_rows(db, read_source(source))
+        sheets = read_source(source)
+        if db.execute('SELECT 1 FROM Admin LIMIT 1').fetchone():
+            sheets.pop('Admin', None)  # keep the admins that are already there
+        import_rows(db, sheets)
     except (ValueError, pymysql.MySQLError) as error:
         sys.exit(f'Import stopped, nothing was saved: {error}')
-    counts = {name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in TABLES}
+    counts = {name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in [*TABLES, 'Admin']}
     print('Imported', ', '.join(f'{n} {name}' for name, n in counts.items()))
 
 
