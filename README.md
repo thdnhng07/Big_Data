@@ -72,7 +72,9 @@ Times are always Vietnam time. Sign-ins last 7 days.
 
 ## How it works
 
-Routes: `#/`, `#/spars`, `#/spar/S0001`, `#/top-up`, `#/spar-booking`, `#/tournaments`, `#/sparnow`, `#/login`, `#/register`, `#/forgot-password`, `#/terms`, `#/privacy`, `#/data`, `#/admin`.
+Routes: `#/`, `#/dashboard`, `#/spars`, `#/spar/S0001`, `#/top-up`, `#/spar-booking`, `#/tournaments`, `#/sparnow`, `#/login`, `#/register`, `#/forgot-password`, `#/terms`, `#/privacy`, `#/data`, `#/admin`.
+
+Until you sign in, `#/` is the landing page; afterwards it is the dashboard, which guests can open at `#/dashboard`. **Spar ngay** starts the onboarding at `#/sparnow`: a greeting, four questions (format, goal, how you join, day), a 6-second loading screen, then the number of matching rooms and a button to sign in. "Bỏ qua" (skip) appears 5 seconds after the first question and opens `#/spars`. The count is real: upcoming rooms on that day with 1 free seat, or 3 for a team. Choosing BP or "only need a judge" finds none, because every room is WSDC and those teams need their own room. The answers are not saved, and the goal does not change the count.
 
 Sign-up asks whether you are a debater or a judge, and saves to `User` plus `Debater` or `Judge`. The Data page describes every table and shows totals only. The Admin page lets admins view all tables, without password hashes.
 
@@ -86,4 +88,4 @@ The database holds names, emails and password hashes, and so does an old `debati
 
 Not included: Google sign-in, emails and other notifications, real payments, booking judge slots and visit tracking. On your computer, the server only accepts connections from that computer.
 
-The logo, mascot, avatar, coin and tournament posters are placeholders: overwrite the SVG files in `public/assets/` with your own. Contact details are placeholders too. The interface design, most interface text and the tournament information come from the original site and belong to their owners. This project is not affiliated with Debatium. Get permission, or replace that content, before deploying it.
+The logo, mascots (`mascot.svg` and the onboarding's `fox.svg`), avatar, coin and tournament posters are placeholders: overwrite the SVG files in `public/assets/` with your own. Contact details are placeholders too. The interface design, most interface text and the tournament information come from the original site and belong to their owners. This project is not affiliated with Debatium. Get permission, or replace that content, before deploying it.

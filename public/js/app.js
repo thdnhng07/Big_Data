@@ -36,6 +36,7 @@ const PATHS = {
   search: '<circle cx="10" cy="10" r="7"/><path d="m21 21-6-6"/>',
   sliders: '<circle cx="14" cy="6" r="2"/><path d="M4 6h8M16 6h4"/><circle cx="8" cy="12" r="2"/><path d="M4 12h2M10 12h10"/><circle cx="17" cy="18" r="2"/><path d="M4 18h11M19 18h1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M18 6 6 18M6 6l12 12"/>', check: '<path d="m5 12 5 5L20 7"/>',
+  star: '<path fill="currentColor" d="m12 3 2.700 5.800 6.300.800-4.600 4.400 1.200 6.300L12 17.200 6.400 20.300 7.600 14 3 9.600l6.300-.800z"/>',
   bolt: '<path d="M13 3v7h6l-8 11v-7H5l8-11"/>', down: '<path d="m6 9 6 6 6-6"/>', left: '<path d="m15 6-6 6 6 6"/>', right: '<path d="m9 6 6 6-6 6"/>',
   arrowLeft: '<path d="M5 12h14M5 12l6 6M5 12l6-6"/>', arrowRight: '<path d="M5 12h14M13 18l6-6M13 6l6 6"/>',
   users: '<circle cx="9" cy="7" r="4"/><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M16 3.1a4 4 0 0 1 0 7.8M21 21v-2a4 4 0 0 0-3-3.9"/>',
@@ -133,6 +134,7 @@ function redrawSpars() {
   if ($('#home-search')) refreshHome();
   if ($('#spars-search')) refreshSpars();
   if ($('#room')) refreshRoom();
+  if ($('#now') && now.step === 'result') refreshNow();
 }
 const waiting = () => `<div class="empty"><p>${spars.error ? errorText(spars.error) : db().loading}</p></div>`;
 function timeLabel(s) {
@@ -168,6 +170,17 @@ function sparCard(s) {
 }
 const pager = (act, page, pages) => (pages > 1 ? `<div class="pager"><button data-act="${act}" data-value="-1" ${page === 1 ? 'disabled' : ''} aria-label="${db().previous}">${icon('left', 18)}</button>${page} / ${pages}<button data-act="${act}" data-value="1" ${page === pages ? 'disabled' : ''} aria-label="${db().next}">${icon('right', 18)}</button></div>` : '');
 const byTime = (a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`);
+
+/* ---------- landing: what "#/" shows until you sign in ---------- */
+const jargonButton = () => `<div class="floating">${flag('md')}<button data-act="jargon">${icon('book', 20)}<span>${t.jargon.title}</span></button></div>`;
+const landingPage = {
+  html() {
+    const l = t.landing, [first, second, glow] = l.title;
+    return `<main class="landing"><nav>${brand()}<div class="row"><a href="#/tournaments">${t.nav.tournaments}</a><a href="#/spar-booking">${t.nav.judges}</a></div></nav>
+      <div class="landing-mid"><h1>${first}<br><span>${second} <em>${glow}</em></span></h1><p>${l.lead}</p>
+        <div class="landing-cta"><a class="solid" href="#/sparnow">${icon('star', 18)}${l.start}</a><a href="#/login">${l.haveAccount}</a></div></div>${jargonButton()}</main>${footer()}`;
+  },
+};
 
 /* ---------- home ---------- */
 const isMember = () => !!me && me.role !== 'Admin';
@@ -277,7 +290,7 @@ function refreshRoom() {
   const who = p => `<li>${avatar()}<b>${esc(p.name)}</b>${p.host ? `<em>${c.card.roleHost}</em>` : ''}${p.side ? `<span class="tag">${val(p.side)} ${p.position}</span>` : ''}<small>@${esc(p.username)}</small>${hosting && !p.host ? `<button class="btn-plain" data-act="ask-room" data-kind="remove" data-id="${s.id}" data-booking="${p.booking}" data-name="${esc(p.name)}">${r.actions.remove}</button>` : ''}</li>`;
   const head = text => `<h2 class="rule">${text}</h2>`;
   const seek = text => `<div class="seek small">${text}</div>`;
-  $('#room').innerHTML = `<a class="back" href="#/">${icon('arrowLeft', 16)} ${d.back}</a>
+  $('#room').innerHTML = `<a class="back" href="#/dashboard">${icon('arrowLeft', 16)} ${d.back}</a>
     <h1>${esc(val(s.topic))}${ahead ? ` ${d.sparLaunchingIn}...` : ''}</h1><div class="room-tags">${statusTag(s)}${mineTag(s)}</div>
     ${ahead ? '<section class="countdown"><img src="assets/mascot.svg" alt=""><div id="clock"></div></section>' : ''}
     <div class="facts">${fact('calendar', d.dateFieldLabel, when)}${fact('language', d.language, t.home.filters.languageLabels[s.language])}${fact('ruler', d.format, 'WSDC')}${fact('book', d.motion, `${val(s.topic)} · ${val(s.type)}`)}${fact('users', r.fee, feeText(s))}<div class="room-action">${roomAction(s)}</div></div>
@@ -420,7 +433,7 @@ const authPage = kind => ({
       <form id="auth-form" data-kind="${kind}" class="${kind}" novalidate>${fields}<div class="error" role="alert" hidden></div>${agree}
         <button class="btn-main" type="submit">${login ? l.signIn : r.createAccount} ${icon('arrowRight', 18)}</button>
         <button class="btn-outline" type="button" data-act="google">${login ? l.signInGoogle : r.signUpGoogle} ${icon('arrowRight', 18)}</button>
-        <a class="guest" href="${login ? '#/' : '#/spars'}">${login ? l.loginAsGuest : r.continueGuest}</a>
+        <a class="guest" href="${login ? '#/dashboard' : '#/spars'}">${login ? l.loginAsGuest : r.continueGuest}</a>
         <p class="switch">${login ? l.noAccount : r.alreadyHaveAccount} <a href="${login ? '#/register' : '#/login'}">${login ? l.signUp : r.logIn}</a></p></form></div></div></main>`;
   },
   init() { termsRead = false; },
@@ -457,7 +470,7 @@ const forgotPage = {
   html: () => { const f = t.auth.forgotPassword, c = t.auth.common; return `<main class="notice"><div class="notice-card"><span class="badge-icon">${icon('mail', 24)}</span><h1>${f.heading}</h1><p>${f.subtitle}</p><form id="forgot-form" novalidate>${field('email', c.emailLabel, c.emailPlaceholder, 'email').replace(' *', '')}<div class="error" role="alert" hidden></div><button class="btn-main" type="submit">${f.sendLink}</button></form><a class="back-link" href="#/login">${icon('arrowLeft', 14)} <span>${f.backToLogin}</span></a></div></main>`; },
 };
 const notFoundPage = {
-  html: () => { const n = t.auth.notFound; return `<main class="lost"><div><h1>4<span>0</span>4</h1><div class="lost-card"><span class="compass">🧭</span><h2>${n.heading}</h2><p>${n.subtitle}</p></div><div class="lost-actions"><button data-act="go-back">${icon('arrowLeft', 16)} ${n.goBack}</button><a href="#/">${icon('home', 16)} ${n.dashboard}</a></div></div></main>`; },
+  html: () => { const n = t.auth.notFound; return `<main class="lost"><div><h1>4<span>0</span>4</h1><div class="lost-card"><span class="compass">🧭</span><h2>${n.heading}</h2><p>${n.subtitle}</p></div><div class="lost-actions"><button data-act="go-back">${icon('arrowLeft', 16)} ${n.goBack}</button><a href="#/dashboard">${icon('home', 16)} ${n.dashboard}</a></div></div></main>`; },
 };
 const legalPage = {
   html: () => `<div class="legal-page"><header><nav><a class="legal-brand" href="#/">Debatiom</a><a class="legal-home" href="#/">${icon('arrowLeft', 17)} ${lang === 'en' ? 'Back to home' : 'Về trang chủ'}</a></nav></header><main><article class="legal">${t.legal}</article></main></div>`,
@@ -614,7 +627,7 @@ const tourPage = {
       <main><h1>${c.hero.title}</h1><p class="lead">${c.hero.description}</p><div class="hero-cta"><a class="btn-tour plain" href="#/spar-booking">${c.hero.practiceCta}</a><button class="btn-pill" data-act="tour-add">${icon('plus')} ${c.hero.addTournamentCta}</button></div>
         <div class="tour-filters"><input id="tour-search" aria-label="${c.filters.searchPlaceholder}" placeholder="${c.filters.searchPlaceholder}" value="${esc(tour.query)}"><div class="row gap-8"><div id="tour-status"></div><button class="funnel" data-act="tour-panel" aria-label="${c.filters.filterButtonLabel}">${icon('funnel')}</button></div></div><div id="tour-panel"></div>
         <div id="tour-list"></div></main>
-      <div class="floating">${flag('md')}<button data-act="jargon">${icon('book', 20)}<span>${t.jargon.title}</span></button></div></div>`;
+      ${jargonButton()}</div>`;
   },
   init() {
     refreshTour();
@@ -630,40 +643,59 @@ const openAddTour = () => {
   openModal(`${closeButton(t.booking.closeDialog)}<form id="tour-form"><span class="pill">${a.pill}</span><h2 id="modal-title" class="big-title">${a.title}</h2><p class="sub">${a.description}</p><label>${a.overviewLink}<input name="url" type="url" required placeholder="${a.overviewPlaceholder}"></label><label>${a.note}<textarea name="note" rows="4" placeholder="${a.notePlaceholder}"></textarea></label><div class="modal-foot"><button type="button" class="btn-pill" data-act="close-modal">${a.cancel}</button><button class="btn-tour plain" type="submit">${a.submit}</button></div></form>`, 'add-tour');
 };
 
-/* ---------- SparNow ---------- */
-const now = { step: 'welcome', stage: 0, skip: false };
-const NOW_STEPS = ['welcome', 'loading', 'result'];
+/* ---------- SparNow: the questions behind "Spar ngay" ---------- */
+const NOW_STEPS = ['welcome', 'format', 'goal', 'party', 'date', 'loading', 'result'];
+const NOW_PROGRESS = [0, 14, 28, 50, 68, 81, 100]; // % of the bar at each step
+const TEAM_SIZE = 3; // WSDC
+const now = {};
+const resetNow = () => Object.assign(now, { step: 'welcome', stage: 0, skip: false, answers: {} });
+const isQuestion = step => step in t.sparnow.questions;
+/* Upcoming rooms on the chosen day with enough free seats. Every room is WSDC, and people who only need a judge must host their own. */
+function nowMatches() {
+  const { format, party, date } = now.answers, seats = { solo: 1, team: TEAM_SIZE }[party];
+  return format === 'WSDC' && seats ? spars.all.filter(s => isAhead(s) && s.date === date && MAX_DEBATERS - s.debaters.length >= seats).length : 0;
+}
+function nowOptions(step) {
+  const pick = (value, html, cls) => `<button class="${cls}" data-act="now-pick" data-key="${step}" data-value="${value}" aria-pressed="${now.answers[step] === value}">${html}</button>`;
+  if (step !== 'date') return `<div class="now-options" role="group" aria-labelledby="now-ask">${Object.entries(t.sparnow.questions[step].options).map(([v, label]) => pick(v, label, 'now-option')).join('')}</div>`;
+  const weekday = new Intl.DateTimeFormat(locale(), { weekday: 'long' }), today = new Date();
+  const days = Array.from({ length: 7 }, (_, i) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + i + 1));
+  return `<div class="now-days" role="group" aria-labelledby="now-ask">${days.map(d => pick(isoDay(d), `<small>${weekday.format(d)}</small><b>${d.getDate()}/${d.getMonth() + 1}</b>`, 'now-day')).join('')}</div>`;
+}
 function refreshNow() {
-  const n = t.sparnow, step = now.step, i = NOW_STEPS.indexOf(step);
-  const progress = step === 'result' ? 4 : i + now.stage;
-  const next = (label = n.actions.continue) => `<button class="now-next" data-act="now-next">${label}${icon('right', 18)}</button>`;
-  const skip = `<a class="now-skip" href="#/spars" ${now.skip ? '' : 'hidden'}>${n.actions.skip}</a>`;
-  const foot = (a, b) => `<div class="now-foot">${a}${b}</div>`;
-  const hero = (text, cls = '') => `<div class="now-mid column"><p class="bubble">${text}</p><img class="${cls}" src="assets/mascot.svg" alt=""></div>`;
+  const n = t.sparnow, { step } = now, fox = '<img src="assets/fox.svg" alt="">';
+  const bubble = text => `<p class="bubble" id="now-ask" tabindex="-1">${text}</p>`;
+  const next = (label = n.actions.continue, off = false) => `<button class="now-next" data-act="now-next" ${off ? 'disabled' : ''}>${label}${icon('right', 18)}</button>`;
   let html;
-  if (step === 'welcome') html = hero(n.welcome.greeting) + foot(`<a class="now-skip" href="#/">${n.actions.return}</a>`, next());
-  else if (step === 'loading') html = `<div class="now-mid column loading"><img class="hero" src="assets/mascot.svg" alt=""><p>${n.loading.stages[now.stage]}</p><div class="dots">${n.loading.stages.map((_, k) => `<i class="${k === now.stage ? 'on' : ''}"></i>`).join('')}</div></div>`;
-  else html = hero(fill(n.result.message, { count: spars.all?.filter(isAhead).length ?? 0 }), 'hero') + foot(skip, next(n.result.cta));
-  $('#now').innerHTML = `<div class="progress"><div><i style="width:${progress / 4 * 100}%"></i></div></div>${html}`;
+  if (step === 'welcome') html = `<div class="now-mid">${bubble(n.welcome.greeting)}${fox}</div><div class="now-foot">${next()}</div>`;
+  else if (isQuestion(step)) html = `<div class="now-ask">${fox}${bubble(n.questions[step].ask)}</div>${nowOptions(step)}<div class="now-foot"><a class="now-skip" href="#/spars" ${now.skip ? '' : 'hidden'}>${n.actions.skip}</a>${next(undefined, !now.answers[step])}</div>`;
+  else if (step === 'loading') html = `<div class="now-mid loading">${fox}<p>${n.loading.stages[now.stage]}</p><div class="dots">${n.loading.stages.map((_, k) => `<i class="${k === now.stage ? 'on' : ''}"></i>`).join('')}</div></div>`;
+  else {
+    const count = spars.all ? nowMatches() : 0;
+    html = `<div class="now-mid">${bubble(!spars.all ? (spars.error ? errorText(spars.error) : db().loading) : count ? fill(n.result.message, { count }) : n.result.none)}${fox}${next(me ? undefined : n.result.cta)}</div>`;
+  }
+  $('#now').innerHTML = `<div class="progress"><div><i style="width:${NOW_PROGRESS[NOW_STEPS.indexOf(step)]}%"></i></div></div>${html}`;
+}
+/* Starts the timers of the current step: skip appears 5 seconds after the first question, each loading screen lasts 2. */
+function runNow() {
+  if (isQuestion(now.step) && !now.skip) later(() => { now.skip = true; if ($('.now-skip')) $('.now-skip').hidden = false; }, 5000);
+  if (now.step === 'loading') later(() => { if (now.stage < 2) now.stage += 1; else now.step = 'result'; refreshNow(); runNow(); }, 2000);
 }
 function nowNext() {
   if (now.step === 'result') { location.hash = me ? '#/' : '#/login'; return; }
+  const first = now.step === 'welcome';
   now.step = NOW_STEPS[NOW_STEPS.indexOf(now.step) + 1];
   refreshNow();
-  if (now.step === 'loading') runLoading();
-}
-function runLoading() {
-  const advance = () => { if (now.stage < 2) { now.stage += 1; later(advance, 2000); } else now.step = 'result'; refreshNow(); };
-  later(advance, 2000);
+  $('.bubble')?.focus({ preventScroll: true });
+  if (first || now.step === 'loading') runNow();
 }
 const nowPage = {
   html: () => '<main id="now" class="now"></main>',
   init(_, fresh) {
-    if (fresh) Object.assign(now, { step: 'welcome', stage: 0, skip: false });
+    if (fresh) resetNow();
     refreshNow();
     loadSpars();
-    if (now.step === 'loading') runLoading();
-    if (!now.skip) later(() => { now.skip = true; const s = $('.now-skip[hidden]'); if (s) s.hidden = false; }, 5000);
+    runNow();
   },
 };
 
@@ -733,7 +765,7 @@ function render() {
   const path = location.hash.replace(/^#\/?/, ''), [name, id, via] = path.split('/');
   if (name === 'spar' && via === 'invite') invites.add(id);
   const fresh = path !== previousPath;
-  const page = Object.hasOwn(ROUTES, name) ? ROUTES[name] : notFoundPage;
+  const page = name === '' && !me ? landingPage : Object.hasOwn(ROUTES, name) ? ROUTES[name] : notFoundPage;
   document.documentElement.lang = lang;
   document.body.classList.remove('sheet-open');
   if (fresh) { home.open = false; tour.menu = false; booking.message = ''; }
@@ -818,6 +850,7 @@ const ACTIONS = {
   jargon: openJargon,
   burger(el) { const m = $('.tour-mobile'); m.hidden = !m.hidden; el.setAttribute('aria-expanded', !m.hidden); },
   'now-next': nowNext,
+  'now-pick'(el) { now.answers[el.dataset.key] = el.dataset.value; keepFocus(el, refreshNow); },
 };
 
 document.addEventListener('click', e => {

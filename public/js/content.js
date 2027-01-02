@@ -215,25 +215,62 @@ const COPY = {
     "empty": "Không tìm thấy spar nào."
    }
   },
+  "landing": {
+   "title": [
+    "Đừng mất thời gian điều phối.",
+    "Bắt đầu tranh",
+    "biện."
+   ],
+   "lead": "Tìm đối thủ cùng trình độ, đặt lịch với giám khảo đã được xác minh và đảm bảo buổi spar diễn ra thành công. Tất cả – ở cùng một nơi",
+   "start": "Spar ngay",
+   "haveAccount": "Tôi đã có tài khoản"
+  },
   "sparnow": {
    "welcome": {
-    "greeting": "Chào bạn! Tớ sẽ giúp bạn tìm Spar!"
+    "greeting": "Chào bạn! Tớ là Cáo Tím!"
+   },
+   "questions": {
+    "format": {
+     "ask": "Lựa chọn luật đấu bạn muốn",
+     "options": {
+      "WSDC": "WSDC",
+      "BP": "BP"
+     }
+    },
+    "goal": {
+     "ask": "Lựa chọn mục tiêu Spar của bạn",
+     "options": {
+      "tournament": "Đi giải",
+      "skills": "Cải thiện kỹ năng"
+     }
+    },
+    "party": {
+     "ask": "Lựa chọn hình thức tham gia",
+     "options": {
+      "solo": "Đăng ký cá nhân",
+      "team": "Đã có 1 team, cần tìm thêm đội đối thủ",
+      "judge": "Đã đủ các đội đấu, chỉ cần tìm Judge"
+     }
+    },
+    "date": {
+     "ask": "Bạn muốn Spar vào ngày nào?"
+    }
    },
    "loading": {
     "stages": [
-     "Đang tìm các spar sắp diễn ra",
+     "Cáo đang tìm cho bạn trận Spar phù hợp",
      "Bạn có biết, Debatiom chỉ tốn 5 phút để tìm Spar cho bạn",
-     "Nếu cần hỗ trợ, bạn hãy liên lạc qua Facebook"
+     "Nếu cần hỗ trợ, bạn hãy liên lạc Facebook Cáo Tím, Cáo chạy qua liền"
     ]
    },
    "result": {
-    "message": "Số spar sắp diễn ra: {count}",
+    "message": "Đã tìm thấy {count} phòng đấu phù hợp",
+    "none": "Chưa có phòng đấu phù hợp. Bạn hãy tạo phòng đầu tiên nhé!",
     "cta": "Đăng nhập/Đăng ký để tiếp tục"
    },
    "actions": {
     "continue": "Tiếp tục",
-    "skip": "Bỏ qua",
-    "return": "Quay lại trang chủ"
+    "skip": "Bỏ qua"
    }
   },
   "tournaments": {
@@ -548,25 +585,62 @@ const COPY = {
     "empty": "No spars match your filters."
    }
   },
+  "landing": {
+   "title": [
+    "Stop wasting time organising.",
+    "Start",
+    "debating."
+   ],
+   "lead": "Find opponents at your level, book verified judges and make sure your spar happens. All in one place",
+   "start": "Spar now",
+   "haveAccount": "I already have an account"
+  },
   "sparnow": {
    "welcome": {
-    "greeting": "Hi there! I can help you find a spar!"
+    "greeting": "Hi there! I'm Purple Fox!"
+   },
+   "questions": {
+    "format": {
+     "ask": "Choose the debate format you want",
+     "options": {
+      "WSDC": "WSDC",
+      "BP": "BP"
+     }
+    },
+    "goal": {
+     "ask": "Choose the goal of your spar",
+     "options": {
+      "tournament": "Prepare for a tournament",
+      "skills": "Improve my skills"
+     }
+    },
+    "party": {
+     "ask": "Choose how you are joining",
+     "options": {
+      "solo": "On my own",
+      "team": "We have 1 team and need opponents",
+      "judge": "We have all the teams and only need a judge"
+     }
+    },
+    "date": {
+     "ask": "Which day do you want to spar?"
+    }
    },
    "loading": {
     "stages": [
-     "Finding upcoming spars...",
-     "Did you know? Debatiom takes only 5 minutes to find your Spar",
-     "Need help? Reach out on Facebook"
+     "Fox is looking for a spar that suits you",
+     "Did you know? Debatiom takes only 5 minutes to find your spar",
+     "Need help? Message Purple Fox on Facebook and Fox will come running"
     ]
    },
    "result": {
-    "message": "Upcoming spars: {count}",
+    "message": "Matching rooms found: {count}",
+    "none": "No matching rooms yet. Be the first to create one!",
     "cta": "Sign in / Sign up to continue"
    },
    "actions": {
     "continue": "Continue",
-    "skip": "Skip",
-    "return": "Return to main page"
+    "skip": "Skip"
    }
   },
   "tournaments": {
